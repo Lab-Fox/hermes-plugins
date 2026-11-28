@@ -1,17 +1,18 @@
 name: netcrawler
 label: NetCrawler
 kind: standalone
-version: 1.0.0
+version: 1.2.0
 manifest_version: 2
 author: Fox
 license: MIT
 description: >
-  Site crawler and keyless web-research layer. Federated no-key search
-  (DuckDuckGo, Bing, Google News, Yahoo, SearXNG, Marginalia), a curl_cffi ->
-  Patchright escalation ladder that dismisses age gates, consent walls and JS
-  challenges, whole-site crawling with sitemaps and adaptive stopping,
-  CSS/XPath structured extraction, and a local SQLite+FTS5 corpus. Requires no
-  API key, account or paid service.
+  Lets the agent search and read the web with no API key or account. Nothing to
+  set up: once on, the agent uses its tools (net_search, net_fetch, net_crawl,
+  net_extract, net_corpus...) whenever it needs the web, and you can simply ask
+  it to search, read a page or crawl a site. It gets past consent walls, age
+  gates and JS challenges by stepping up to a real browser, crawls whole sites,
+  extracts structured data and keeps a local searchable copy. The gear icon
+  here sets the browser, crawl limits, robots.txt and a proxy.
 provides_tools:
   - net_search
   - net_fetch
@@ -19,6 +20,10 @@ provides_tools:
   - net_status
   - net_extract
   - net_corpus
+  - net_api
+  - net_browse
+  - net_replay
+  - net_session
 config_schema:
   browser_channel:
     type: str

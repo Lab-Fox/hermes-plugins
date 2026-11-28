@@ -1,0 +1,10 @@
+{
+  "name": "accounts",
+  "label": "Accounts",
+  "description": "Backend for the Desktop key menu: lists saved keys by label and switches the starting key",
+  "icon": "KeyRound",
+  "version": "2.0.0",
+  "tab": { "path": "/accounts", "hidden": true },
+  "entry": "dist/index.js",
+  "api": "plugin_api.py"
+}

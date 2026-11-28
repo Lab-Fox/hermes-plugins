@@ -1,0 +1,451 @@
+"""API-first ingestion.
+
+Most content sites expose their data far more cheaply than their HTML: WordPress
+ships a REST API at ``/wp-json/``, and a large share of the rest serves JSON from
+``/api/``. One API page can carry a hundred records where one HTML page carries
+one, so discovering the endpoint turns a 18,000-request crawl into ~200.
+
+This module finds the endpoint, pages through it, maps fields and turns each
+record into a corpus document. It deliberately stays small: the HTTP client,
+rate limiter, robots parsing and corpus already exist.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html as html_mod
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Optional
+from urllib.parse import quote, urlsplit, urlunsplit, urljoin
+
+from .fetch import Ladder
+from .robots import RobotsRules
+from .urlutil import host_of, normalize
+
+WP_REL = "https://api.w.org/"
+JSON_CONTENT_TYPES = ("application/json", "application/problem+json", "application/ld+json")
+
+# Field maps that work out of the box on a WordPress REST collection.
+WP_FIELDS: dict[str, str] = {
+    "id": "id",
+    "title": "title.rendered",
+    "url": "link",
+    "date": "date",
+    "excerpt": "excerpt.rendered",
+    "author": "author",
+    "categories": "categories",
+    "tags": "tags",
+}
+
+TAG_RE = re.compile(r"<[^>]+>")
+WS_RE = re.compile(r"\s+")
+
+# Pagination shapes seen in the wild. First match wins, so put the common ones first.
+NEXT_KEYS = ("next", "next_page", "nextPage", "next_url", "nextUrl", "next_href")
+NEXT_PATHS = ("links.next", "links.next.href", "paging.next", "paging.next.href",
+              "meta.next", "meta.pagination.next", "@odata.nextLink")
+TOTAL_KEYS = ("total", "total_count", "totalCount", "count", "totalItems", "total_results",
+              "x-wp-total")
+
+
+# --------------------------------------------------------------------- helpers
+def strip_html(value: Any) -> str:
+    text = html_mod.unescape(TAG_RE.sub(" ", str(value or "")))
+    return WS_RE.sub(" ", text).strip()
+
+
+def render(value: Any) -> str:
+    """Scalar -> readable string; dict/list -> compact JSON."""
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)[:2000]
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return strip_html(value)
+
+
+def dig(obj: Any, path: str) -> Any:
+    """Resolve a dotted path against nested dicts (and numeric list indices)."""
+    cur = obj
+    for part in str(path or "").split("."):
+        if not part:
+            continue
+        if isinstance(cur, dict):
+            cur = cur.get(part)
+        elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
+            cur = cur[int(part)]
+        else:
+            return None
+    return cur
+
+
+def origin_of(url: str) -> str:
+    parts = urlsplit(url)
+    return urlunsplit((parts.scheme, parts.netloc, "", "", "")).rstrip("/")
+
+
+def json_payload(result: Any) -> Any:
+    """Parse a FetchResult body as JSON, or return None."""
+    if not result or not getattr(result, "ok", False):
+        return None
+    text = (getattr(result, "text", "") or "").lstrip()
+    content_type = (getattr(result, "content_type", "") or "").lower()
+    if "json" not in content_type and not text.startswith(("{", "[")):
+        return None
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
+        return None
+
+
+def find_list(payload: Any, items_path: str = "") -> tuple[str, list]:
+    """Locate the record list inside a payload.
+
+    Returns ``(path, items)``. An explicit ``items_path`` wins; otherwise the
+    longest list of objects up to three levels deep is taken, which is what every
+    wrapper (``data.items``, ``results``, ``payload.records``) looks like.
+    """
+    if items_path:
+        found = dig(payload, items_path)
+        return (items_path, found) if isinstance(found, list) else (items_path, [])
+
+    if isinstance(payload, list):
+        return "", payload
+
+    best: tuple[str, list] = ("", [])
+    for path, value in _walk_lists(payload, "", 0):
+        if isinstance(value, list) and _looks_like_records(value) and len(value) > len(best[1]):
+            best = (path, value)
+    return best
+
+
+def _walk_lists(node: Any, path: str, depth: int) -> Iterable[tuple[str, Any]]:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            child = f"{path}.{key}" if path else str(key)
+            if isinstance(value, (list, dict)):
+                yield child, value
+                if depth < 2:
+                    yield from _walk_lists(value, child, depth + 1)
+
+
+def _looks_like_records(items: list) -> bool:
+    if not items:
+        return False
+    sample = [x for x in items[:5] if isinstance(x, dict)]
+    return bool(sample) and len(sample) == len([x for x in items[:5] if isinstance(x, (dict, str))])
+
+
+def next_url_from(payload: Any, headers: dict[str, str], current: str) -> str:
+    """Best-effort 'next page' for a JSON response."""
+    headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+
+    # RFC 5988: Link: <https://…?page=2>; rel="next"
+    link_header = headers.get("link") or ""
+    for part in link_header.split(","):
+        if 'rel="next"' in part or "rel=next" in part:
+            match = re.search(r"<([^>]+)>", part)
+            if match:
+                return urljoin(current, match.group(1))
+
+    for key in NEXT_KEYS:
+        value = headers.get(key)
+        if value:
+            return urljoin(current, value)
+
+    if isinstance(payload, dict):
+        for key in NEXT_KEYS:
+            value = payload.get(key)
+            if isinstance(value, str) and value:
+                return urljoin(current, value)
+
+    for path in NEXT_PATHS:
+        value = dig(payload, path)
+        if isinstance(value, dict):
+            value = value.get("href") or value.get("url")
+        if isinstance(value, str) and value:
+            return urljoin(current, value)
+
+    return ""
+
+
+def total_from(payload: Any, headers: dict[str, str]) -> int:
+    headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    for key in TOTAL_KEYS:
+        raw = headers.get(key)
+        if raw and str(raw).isdigit():
+            return int(raw)
+    for key in TOTAL_KEYS[:-1]:
+        value = dig(payload, key) if isinstance(payload, dict) else None
+        if isinstance(value, (int, float)):
+            return int(value)
+    return 0
+
+
+# ---------------------------------------------------------------- discovery
+@dataclass
+class Endpoint:
+    url: str
+    kind: str                  # "wp" | "json"
+    collection: str = ""
+    note: str = ""
+
+
+def wp_root_from_html(text: str, headers: dict[str, str], base: str) -> str:
+    """The API root WordPress advertises, if this page is WordPress."""
+    if not text:
+        return ""
+    match = re.search(r'<link[^>]+rel=["\']' + re.escape(WP_REL) + r'["\'][^>]*>', text, re.I)
+    if match:
+        href = re.search(r'href=["\']([^"\']+)["\']', match.group(0), re.I)
+        if href:
+            return urljoin(base, href.group(1))
+    for part in (headers.get("link") or "").split(","):
+        if WP_REL in part:
+            found = re.search(r"<([^>]+)>", part)
+            if found:
+                return urljoin(base, found.group(1))
+    if re.search(r"/wp-(?:content|includes)/", text[:200_000], re.I):
+        return origin_of(base) + "/wp-json/"
+    return ""
+
+
+def discover(ladder: Ladder, url: str, kind: str = "auto") -> tuple[list[Endpoint], list[dict]]:
+    """Candidate API endpoints for a site, cheapest signal first."""
+    attempts: list[dict] = []
+    url = normalize(url) or url
+    origin = origin_of(url)
+
+    # Seed URL is already JSON: use it as-is.
+    seed = ladder.fetch(url, mode="http", allow_browser=False)
+    payload = json_payload(seed)
+    attempts.append({"candidate": url, "status": seed.status, "json": payload is not None})
+    if payload is not None and not isinstance(payload, (str, int)):
+        return [Endpoint(url=url, kind="json", note="seed returned json")], attempts
+
+    candidates: list[Endpoint] = []
+
+    if kind in ("auto", "wp"):
+        wp_root = (wp_root_from_html(seed.text, seed.headers, seed.final_url or url)
+                   or origin + "/wp-json/")
+        if wp_root:
+            for collection in ("posts", "pages"):
+                candidates.append(Endpoint(
+                    url=f"{wp_root.rstrip('/')}/wp/v2/{collection}",
+                    kind="wp", collection=collection,
+                ))
+
+    if kind in ("auto", "json"):
+        for path in ("/api", "/api/v1", "/json"):
+            candidates.append(Endpoint(url=origin + path, kind="json"))
+
+    return candidates, attempts
+
+
+@dataclass
+class Probe:
+    ok: bool
+    endpoint: Endpoint
+    items_path: str = ""
+    sample: dict = field(default_factory=dict)
+    items: list = field(default_factory=list)
+    next_url: str = ""
+    total: int = 0
+    total_pages: int = 0
+    error: str = ""
+
+
+def probe(ladder: Ladder, endpoint: Endpoint, per_page: int = 1) -> Probe:
+    """Fetch one page of a candidate and decide whether it is usable."""
+    url = endpoint.url
+    if endpoint.kind == "wp":
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}per_page={max(1, min(per_page, 100))}&page=1"
+
+    result = ladder.fetch(url, mode="http", allow_browser=False)
+    payload = json_payload(result)
+    if payload is None:
+        return Probe(False, endpoint, error=f"not json (http {result.status})")
+
+    items_path, items = find_list(payload)
+    if not items:
+        # A WP root returns a route table rather than records: reject it here so
+        # discovery can fall through to a concrete collection.
+        return Probe(False, endpoint, error="no record list in payload")
+
+    headers = {str(k).lower(): str(v) for k, v in (result.headers or {}).items()}
+    total_pages = int(headers.get("x-wp-totalpages") or 0)
+    next_url = next_url_from(payload, headers, url) or _next_by_page_number(url, headers)
+    return Probe(
+        ok=True,
+        endpoint=endpoint,
+        items_path=items_path,
+        sample=items[0] if isinstance(items[0], dict) else {"value": items[0]},
+        items=items,
+        next_url=next_url,
+        total=total_from(payload, headers),
+        total_pages=total_pages,
+    )
+
+
+# ------------------------------------------------------------------- harvest
+@dataclass
+class PageResult:
+    url: str
+    items: list
+    next_url: str = ""
+    status: int = 0
+    error: str = ""
+
+
+def page_through(
+    ladder: Ladder,
+    start_url: str,
+    *,
+    max_pages: int,
+    max_items: int,
+    per_page: int,
+    items_path: str = "",
+    delay_s: float = 0.0,
+    first: Optional[PageResult] = None,
+) -> tuple[list[PageResult], list[str]]:
+    """Follow pagination until the cap, the last page, or a repeat.
+
+    ``first`` lets the caller hand over a page it already fetched (the probe),
+    so the first request is never paid for twice.
+    """
+    pages: list[PageResult] = []
+    errors: list[str] = []
+    seen: set[str] = set()
+    url = start_url
+    collected = 0
+
+    if first is not None:
+        pages.append(first)
+        seen.add(first.url)
+        collected += len(first.items)
+        url = first.next_url
+        if collected >= max_items or not url:
+            return pages, errors
+
+    while url and url not in seen and len(pages) < max(1, max_pages):
+        if delay_s:
+            time.sleep(delay_s)
+        seen.add(url)
+
+        result = ladder.fetch(url, mode="http", allow_browser=False)
+        payload = json_payload(result)
+        if payload is None:
+            errors.append(f"{url}: not json (http {result.status})")
+            break
+
+        found_path, items = find_list(payload, items_path)
+        items_path = items_path or found_path
+        headers = {str(k).lower(): str(v) for k, v in (result.headers or {}).items()}
+
+        next_url = next_url_from(payload, headers, url)
+        if not next_url and items:
+            next_url = _next_by_page_number(url, headers)
+
+        pages.append(PageResult(url=url, items=items, next_url=next_url, status=result.status))
+        collected += len(items)
+        if not items or collected >= max_items:
+            break
+        url = next_url
+
+    return pages, errors
+
+
+def _next_by_page_number(url: str, headers: dict[str, str]) -> str:
+    """WordPress-style paging: X-WP-TotalPages plus a page= parameter."""
+    total_pages = headers.get("x-wp-totalpages")
+    if not total_pages or not str(total_pages).isdigit():
+        return ""
+    parts = urlsplit(url)
+    match = re.search(r"(?:^|&)page=(\d+)", parts.query)
+    current = int(match.group(1)) if match else 1
+    next_page = current + 1
+    if next_page > int(total_pages):
+        return ""
+    query = parts.query
+    if match:
+        query = re.sub(r"(^|&)page=\d+", rf"\g<1>page={next_page}", query)
+    else:
+        query = f"{query}&page={next_page}" if query else f"page={next_page}"
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
+
+
+# ------------------------------------------------------------------ mapping
+def map_record(record: Any, fields: dict[str, str]) -> dict[str, str]:
+    if not isinstance(record, dict):
+        return {"value": render(record)}
+    mapped = {name: render(dig(record, path)) for name, path in fields.items()}
+    return {k: v for k, v in mapped.items() if v}
+
+
+def auto_fields(sample: dict, limit: int = 12) -> dict[str, str]:
+    """Fallback field map: every scalar key on the first record."""
+    fields: dict[str, str] = {}
+    for key, value in sample.items():
+        if isinstance(value, (str, int, float, bool)) and len(fields) < limit:
+            fields[key] = key
+        elif isinstance(value, dict) and len(fields) < limit:
+            for sub, sub_value in value.items():
+                if isinstance(sub_value, (str, int, float, bool)) and len(fields) < limit:
+                    fields[f"{key}_{sub}"] = f"{key}.{sub}"
+    return fields
+
+
+def record_doc(mapped: dict[str, str], raw: Any, endpoint_url: str, index: int) -> dict[str, Any]:
+    """One corpus document per API record."""
+    title = mapped.get("title") or mapped.get("name") or mapped.get("headline") or ""
+    url = mapped.get("url") or mapped.get("link") or mapped.get("permalink") or ""
+    if not url:
+        # url_key() drops fragments, so uniqueness has to live in the query.
+        ident = mapped.get("id") or mapped.get("slug") or index
+        sep = "&" if "?" in endpoint_url else "?"
+        url = f"{endpoint_url}{sep}__item={quote(str(ident))}"
+    if not title:
+        title = f"item {mapped.get('id') or index}"
+
+    lines = []
+    for key, value in mapped.items():
+        if key in ("title", "url") or not value:
+            continue
+        lines.append(f"- **{key}**: {value[:500]}")
+    markdown = f"# {title}\n\n" + "\n".join(lines)
+
+    digest = hashlib.sha1(
+        json.dumps(raw, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    return {
+        "url": url,
+        "final_url": url,
+        "title": title[:500],
+        "description": (mapped.get("excerpt") or "")[:500],
+        "markdown": markdown,
+        "text": strip_html(markdown),
+        "content_hash": digest,
+        "method": "api",
+        "provenance": "live",
+        "status": 200,
+        "kind": "api",
+        "words": len(strip_html(markdown).split()),
+        "links": [],
+        "jsonld": [],
+    }
+
+
+# --------------------------------------------------------------------- robots
+def robots_allow(ladder: Ladder, url: str, agent: str = "netcrawler") -> tuple[bool, float]:
+    """(allowed, crawl_delay) for the URL's host, fetched once per call site."""
+    origin = origin_of(url)
+    result = ladder.fetch(f"{origin}/robots.txt", mode="http", allow_browser=False)
+    if not result.ok:
+        return True, 0.0
+    rules = RobotsRules.parse(result.text or "")
+    return rules.allowed(url, agent), (rules.crawl_delay(agent) or 0.0)

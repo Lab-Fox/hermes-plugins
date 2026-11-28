@@ -15,10 +15,13 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import schemas
+from .core import api as api_mod
 from .core import jobs as crawl_jobs
+from .core import pack as pack_mod
 from .core.config import Settings
 from .core.extract import extract_document
 from .core.fetch import Ladder
+from .core.httpfetch import FetchResult
 from .core.filters import compact, prune_to_markdown
 from .core.search import Federation, Hit, hits_from_web_search
 from .core.selectors import extract_records, records_to_csv
@@ -496,8 +499,279 @@ def net_corpus(args: dict, **kwargs: Any) -> str:
         return _err("internal", f"{type(exc).__name__}: {exc}")
 
 
+# --------------------------------------------------------------------- net_api
+def _int_arg(value: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def net_api(args: dict, **kwargs: Any) -> str:
+    try:
+        url = normalize(args.get("url") or "")
+        if not url:
+            return _err("bad_url", "net_api needs an absolute http(s) url")
+        settings = _settings()
+        ladder = _ladder(settings)
+
+        kind = str(args.get("kind") or "auto").lower()
+        if kind not in ("auto", "wp", "json"):
+            kind = "auto"
+        per_page = _int_arg(args.get("per_page"), 100, 1, 100)
+        max_pages = _int_arg(args.get("max_pages"), 5, 1, 50)
+        max_items = _int_arg(args.get("max_items"), 200, 1, 5000)
+        items_path = str(args.get("items_path") or "").strip()
+
+        forced = normalize(args.get("endpoint") or "")
+        if forced:
+            candidates = [api_mod.Endpoint(url=forced, kind="wp" if kind == "wp" else "json")]
+            attempts: list[dict] = [{"candidate": forced, "forced": True, "ok": True}]
+        else:
+            candidates, attempts = api_mod.discover(ladder, url, kind)
+
+        chosen = None
+        for candidate in candidates:
+            result = api_mod.probe(ladder, candidate, per_page=per_page)
+            attempts.append({
+                "candidate": candidate.url,
+                "kind": candidate.kind,
+                "ok": result.ok,
+                "items_path": result.items_path,
+                "sample_keys": sorted(result.sample)[:12] if result.sample else [],
+                "total": result.total,
+                "total_pages": result.total_pages,
+                "error": result.error,
+            })
+            if result.ok:
+                chosen = result
+                break
+
+        if chosen is None:
+            return _json({
+                "ok": False,
+                "url": url,
+                "attempts": attempts,
+                "error": {
+                    "code": "no_api",
+                    "message": "no JSON record list found; fall back to net_fetch or net_crawl",
+                },
+            })
+
+        endpoint = chosen.endpoint
+        allowed, crawl_delay = api_mod.robots_allow(ladder, endpoint.url)
+        if settings.respect_robots and not allowed:
+            return _json({
+                "ok": False,
+                "url": url,
+                "endpoint": endpoint.url,
+                "attempts": attempts,
+                "error": {"code": "robots_disallowed", "message": "robots.txt disallows this path"},
+            })
+
+        start = endpoint.url
+        if endpoint.kind == "wp":
+            sep = "&" if "?" in start else "?"
+            start = f"{start}{sep}per_page={per_page}&page=1"
+
+        delay_s = max(crawl_delay, settings.request_delay_ms / 1000.0)
+        first_page = api_mod.PageResult(url=start, items=chosen.items, next_url=chosen.next_url, status=200)
+        pages, errors = api_mod.page_through(
+            ladder,
+            start,
+            max_pages=max_pages,
+            max_items=max_items,
+            per_page=per_page,
+            items_path=items_path,
+            delay_s=delay_s,
+            first=first_page,
+        )
+
+        records = [item for page in pages for item in page.items][:max_items]
+        fields = args.get("fields")
+        if not isinstance(fields, dict) or not fields:
+            fields = dict(api_mod.WP_FIELDS) if endpoint.kind == "wp" else api_mod.auto_fields(chosen.sample)
+        else:
+            fields = {str(k): str(v) for k, v in fields.items()}
+
+        stored = 0
+        new_docs = 0
+        sample: list[dict] = []
+        if args.get("store", True) is not False:
+            corpus = _corpus()
+            for index, record in enumerate(records):
+                mapped = api_mod.map_record(record, fields)
+                if len(sample) < 3:
+                    sample.append(mapped)
+                outcome = corpus.upsert_doc(api_mod.record_doc(mapped, record, endpoint.url, index))
+                stored += 1
+                if outcome.get("new"):
+                    new_docs += 1
+        else:
+            for record in records[:3]:
+                sample.append(api_mod.map_record(record, fields))
+
+        return _ok(
+            url=url,
+            endpoint=endpoint.url,
+            kind=endpoint.kind,
+            collection=endpoint.collection,
+            items_path=chosen.items_path,
+            fields=fields,
+            pages=len(pages),
+            records=len(records),
+            stored=stored,
+            new_documents=new_docs,
+            reported_total=chosen.total,
+            reported_pages=chosen.total_pages,
+            page_urls=[page.url for page in pages][:10],
+            sample=sample,
+            attempts=attempts,
+            errors=errors[:5],
+        )
+    except Exception as exc:
+        logger.exception("net_api failed")
+        return _err("internal", f"{type(exc).__name__}: {exc}")
+
+
 def settings_export_dir() -> str:
     return str(_settings().data_dir / "exports")
+
+
+# ---------------------------------------------------------------- pack browser
+def net_browse(args: dict, **kwargs: Any) -> str:
+    """Render a page in the pack browser (own profile, optional session) and store it."""
+    try:
+        url = normalize(args.get("url") or "")
+        if not url:
+            return _err("bad_url", "net_browse needs an absolute http(s) url")
+        ready, reason = pack_mod.available()
+        if not ready:
+            return _err("pack_unavailable", reason)
+        headless = args.get("headless")
+        payload = pack_mod.render(
+            url,
+            session=str(args.get("session") or ""),
+            headless=True if headless is None else bool(headless),
+            max_flows=_int_arg(args.get("max_flows"), 120, 5, 800),
+            timeout_s=float(args.get("timeout_s") or 90),
+        )
+        if not payload.get("ok"):
+            return _json({"ok": False, "url": url, "error": payload.get("error")})
+
+        html = payload.get("html") or ""
+        text = payload.get("text") or ""
+        status = int(payload.get("status") or 0)
+        result = FetchResult(
+            url=url,
+            final_url=payload.get("final_url") or url,
+            status=status,
+            ok=200 <= status < 400,
+            content=html.encode("utf-8", errors="replace"),
+            text=html,
+            headers={str(k).lower(): v for k, v in (payload.get("headers") or {}).items()},
+            content_type="text/html",
+            method="pack-browser",
+            provenance="live",
+        )
+        doc = extract_document(result, query=str(args.get("query") or ""))
+        if text:
+            doc["text"] = text          # what a reader sees, not raw markup
+        saved_id = 0
+        if args.get("save", True) is not False:
+            saved_id = _corpus().upsert_doc(doc).get("id", 0)
+        max_chars = _int_arg(args.get("max_chars"), 12000, 500, 60000)
+        return _ok(
+            url=url,
+            final_url=doc.get("final_url"),
+            title=doc.get("title") or payload.get("title") or "",
+            status=status,
+            method="pack-browser",
+            session_used=payload.get("session_used") or "",
+            capture_id=payload.get("capture_id") or 0,
+            flows=payload.get("flows") or [],
+            words=doc.get("words"),
+            doc_id=saved_id,
+            markdown=compact(text or doc.get("text") or "", max_chars),
+        )
+    except Exception as exc:
+        logger.exception("net_browse failed")
+        return _err("internal", f"{type(exc).__name__}: {exc}")
+
+
+def net_session(args: dict, **kwargs: Any) -> str:
+    """Capture, list, inspect or fork a browser session (cookies + DOM + IndexedDB)."""
+    try:
+        ready, reason = pack_mod.available()
+        if not ready:
+            return _err("pack_unavailable", reason)
+        action = str(args.get("action") or "list").lower()
+        if action == "list":
+            payload = pack_mod.session_list()
+        elif action == "capture":
+            url = normalize(args.get("url") or "")
+            if not url:
+                return _err("bad_url", "action=capture needs a url")
+            payload = pack_mod.session_capture(
+                url, label=str(args.get("label") or ""),
+                wait_s=float(args.get("wait_s") or 3))
+        elif action == "show":
+            payload = pack_mod.session_show(str(args.get("id") or ""))
+        elif action == "fork":
+            payload = pack_mod.session_fork(
+                str(args.get("id") or ""), normalize(args.get("url") or ""))
+        elif action == "lineage":
+            payload = pack_mod.session_lineage(str(args.get("id") or ""))
+        else:
+            return _err("bad_action", f"unknown action {action!r}")
+        if not payload.get("ok"):
+            return _json({"ok": False, "action": action, "error": payload.get("error")})
+        payload["note"] = ("a session is one file; pass its id as net_browse(session=...) "
+                           "to render as that identity")
+        return _json(payload)
+    except Exception as exc:
+        logger.exception("net_session failed")
+        return _err("internal", f"{type(exc).__name__}: {exc}")
+
+
+def net_replay(args: dict, **kwargs: Any) -> str:
+    """Re-issue a captured request with one variable changed, then diff the answers."""
+    try:
+        ready, reason = pack_mod.available()
+        if not ready:
+            return _err("pack_unavailable", reason)
+        action = str(args.get("action") or "send").lower()
+        if action == "diff":
+            payload = pack_mod.replay_diff(int(args.get("a") or 0), int(args.get("b") or 0))
+        elif action == "send":
+            headers = args.get("headers") or []
+            payload = pack_mod.replay_send(
+                capture_id=args.get("capture_id"),
+                flow=int(args.get("flow") or 0),
+                url=normalize(args.get("url") or "") if args.get("url") else "",
+                method=str(args.get("method") or "GET"),
+                headers=[list(h) for h in headers],
+                body=args.get("body"),
+                mutations={
+                    "method": args.get("change_method"),
+                    "url": args.get("change_url"),
+                    "set_headers": args.get("set_headers"),
+                    "drop_headers": args.get("drop_headers"),
+                    "header_order": args.get("header_order"),
+                    "body": args.get("change_body"),
+                    "body_replace": args.get("body_replace"),
+                },
+                label=str(args.get("label") or ""),
+                timeout_s=float(args.get("timeout_s") or 30),
+            )
+        else:
+            return _err("bad_action", f"unknown action {action!r}")
+        if not payload.get("ok"):
+            return _json({"ok": False, "action": action, "error": payload.get("error")})
+        return _json(payload)
+    except Exception as exc:
+        logger.exception("net_replay failed")
+        return _err("internal", f"{type(exc).__name__}: {exc}")
 
 
 TOOLS = [
@@ -507,4 +781,8 @@ TOOLS = [
     (schemas.NET_STATUS["name"], schemas.NET_STATUS, net_status),
     (schemas.NET_EXTRACT["name"], schemas.NET_EXTRACT, net_extract),
     (schemas.NET_CORPUS["name"], schemas.NET_CORPUS, net_corpus),
+    (schemas.NET_API["name"], schemas.NET_API, net_api),
+    (schemas.NET_BROWSE["name"], schemas.NET_BROWSE, net_browse),
+    (schemas.NET_SESSION["name"], schemas.NET_SESSION, net_session),
+    (schemas.NET_REPLAY["name"], schemas.NET_REPLAY, net_replay),
 ]

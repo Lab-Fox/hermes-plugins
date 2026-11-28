@@ -153,6 +153,44 @@ NET_EXTRACT = {
     },
 }
 
+NET_API = {
+    "name": "net_api",
+    "description": (
+        "Harvest a site's own JSON API instead of paging its HTML. It discovers the endpoint "
+        "(WordPress /wp-json/, <link rel=api>, common /api roots, or an explicit endpoint), "
+        "follows pagination (page=, Link: rel=next, or a next field), maps fields with dotted "
+        "paths, and stores one corpus document per record. On a WordPress site this turns an "
+        "N-page crawl into roughly N/100 requests. Returns the endpoint used, records seen and "
+        "stored, the field map and a sample."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "description": "Site root, any page on the site, or a JSON endpoint."},
+            "endpoint": {"type": "string", "description": "Explicit API collection URL; skips discovery."},
+            "kind": {"type": "string", "enum": ["auto", "wp", "json"], "description": "Dialect hint (default auto)."},
+            "items_path": {
+                "type": "string",
+                "description": "Dotted path to the record list, e.g. 'data.items'. Auto-detected by default.",
+            },
+            "fields": {
+                "type": "object",
+                "additionalProperties": {"type": "string"},
+                "description": (
+                    "Field map {name: dotted.path}. Defaults to the WordPress set "
+                    "(title, url, date, excerpt) or every scalar on the first record."
+                ),
+            },
+            "per_page": {"type": "integer", "description": "Records per request on page-style APIs (default 100, max 100)."},
+            "max_pages": {"type": "integer", "description": "Page cap (default 5, max 50)."},
+            "max_items": {"type": "integer", "description": "Record cap (default 200, max 5000)."},
+            "store": {"type": "boolean", "description": "Store each record in the corpus (default true)."},
+        },
+        "required": ["url"],
+    },
+}
+
+
 NET_CORPUS = {
     "name": "net_corpus",
     "description": (
@@ -181,4 +219,107 @@ NET_CORPUS = {
     },
 }
 
-ALL = [NET_SEARCH, NET_FETCH, NET_CRAWL, NET_STATUS, NET_EXTRACT, NET_CORPUS]
+NET_BROWSE = {
+    "name": "net_browse",
+    "description": (
+        "Render a page in a real Chrome the plugin owns, then store it in the corpus. "
+        "Unlike net_fetch this browser has its own profile and devtools socket, so you can "
+        "(a) render JavaScript-heavy pages the HTTP rung cannot read, (b) render AS a stored "
+        "session by passing session=<id> so a logged-in view comes back without a human "
+        "logging in, and (c) get the page's network traffic listed with a capture_id that "
+        "net_replay can re-issue. Use net_session first to capture or list sessions."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "description": "Page to render."},
+            "session": {"type": "string", "description": "Session id from net_session to render as that identity."},
+            "query": {"type": "string", "description": "Focus the extracted markdown on this query."},
+            "save": {"type": "boolean", "description": "Store the page in the corpus (default true)."},
+            "headless": {"type": "boolean", "description": "Headless render (default true)."},
+            "max_flows": {"type": "integer", "description": "How many network requests to list (default 120)."},
+            "max_chars": {"type": "integer", "description": "Cap for returned markdown (default 12000)."},
+            "timeout_s": {"type": "number", "description": "Hard deadline for the render (default 90)."},
+        },
+        "required": ["url"],
+    },
+}
+
+NET_SESSION = {
+    "name": "net_session",
+    "description": (
+        "Work with browser sessions as artifacts. A session is one hashed file carrying "
+        "cookies, DOM storage and IndexedDB, plus an explicit list of the planes it could not "
+        "carry. action='capture' freezes a live (public) page visit; 'list' shows the store; "
+        "'show' inspects one; 'fork' applies one to a fresh empty profile and reports what "
+        "landed. Capturing a LOGGED-IN session needs a human at the keyboard -- use "
+        "`python session.py capture --interactive` in the pack folder for that, then "
+        "net_browse(session=<id>)."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["list", "capture", "show", "fork", "lineage"],
+                "description": "Operation (default list). lineage shows where a session came from and what it produced.",
+            },
+            "url": {"type": "string", "description": "Page for action=capture, or page to open for action=fork."},
+            "id": {"type": "string", "description": "Session id (first 12 chars is enough) for show/fork."},
+            "label": {"type": "string", "description": "Label for action=capture."},
+            "wait_s": {"type": "number", "description": "Settle time before capturing (default 3)."},
+        },
+        "required": [],
+    },
+}
+
+NET_REPLAY = {
+    "name": "net_replay",
+    "description": (
+        "The bisect primitive: re-issue a request with exactly one thing changed and diff the "
+        "answers. Seed from a net_browse capture (capture_id + flow index) or give a url and "
+        "headers directly, then mutate a header, header ORDER, cookie set or body. "
+        "action='diff' compares two recorded replays field by field. This is how you find out "
+        "which signal a wall actually keys on, instead of guessing."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["send", "diff"], "description": "Operation (default send)."},
+            "capture_id": {"type": "integer", "description": "Capture to seed the request from."},
+            "flow": {"type": "integer", "description": "Index within that capture (default 0)."},
+            "url": {"type": "string", "description": "Request url when not seeding from a capture."},
+            "method": {"type": "string", "description": "HTTP method (default GET)."},
+            "headers": {
+                "type": "array",
+                "items": {"type": "array", "items": {"type": "string"}},
+                "description": "Ordered [name, value] pairs for a manual request. Order is preserved.",
+            },
+            "body": {"type": "string", "description": "Request body for a manual request."},
+            "set_headers": {
+                "type": "array", "items": {"type": "string"},
+                "description": "Headers to add or replace, e.g. ['Referer: https://x/'].",
+            },
+            "drop_headers": {"type": "array", "items": {"type": "string"}, "description": "Headers to remove."},
+            "header_order": {
+                "type": "string",
+                "description": "Comma-separated header names to move to the front, in that order.",
+            },
+            "body_replace": {
+                "type": "array", "items": {"type": "string"},
+                "description": "[old, new] substring replacement inside the body.",
+            },
+            "change_method": {"type": "string", "description": "Mutate the method."},
+            "change_url": {"type": "string", "description": "Mutate the url."},
+            "change_body": {"type": "string", "description": "Replace the whole body."},
+            "label": {"type": "string", "description": "Label for this replay."},
+            "a": {"type": "integer", "description": "First replay id for action=diff."},
+            "b": {"type": "integer", "description": "Second replay id for action=diff."},
+            "timeout_s": {"type": "number", "description": "Request timeout (default 30)."},
+        },
+        "required": [],
+    },
+}
+
+ALL = [NET_SEARCH, NET_FETCH, NET_CRAWL, NET_STATUS, NET_EXTRACT, NET_CORPUS,
+       NET_BROWSE, NET_SESSION, NET_REPLAY]

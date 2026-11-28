@@ -1,15 +1,38 @@
 name: publish-guard
 label: Publish Guard
 kind: standalone
-version: 1.0.0
+version: 1.1.0
 author: Fox
 description: >
-  Checks what is about to leave this PC before Hermes publishes it. Before a git push,
-  gh repo/release/gist create, a package publish or a GitHub/GitLab tool call that writes
-  content, it scans exactly what would be sent for your real keys, anything that looks like a
-  credential, credential files, your user-folder paths, email, computer name and key labels,
-  and commit authors using your real email. Findings block the command; making something
-  public asks for approval. Adds `hermes publish-guard scan|allow|list|forget`. Local only.
+  Keeps your secrets out of anything Hermes publishes. Nothing to do once it is
+  on: before Hermes pushes to git, creates a GitHub repo, release or gist,
+  publishes a package or writes to GitHub/GitLab through a tool, it scans what
+  would be sent for your API keys, credential files, user-folder paths, email,
+  computer name and key labels. A finding blocks the command and says why;
+  making something public asks you first. The gear icon here adds emails or
+  words to watch for. To check a folder yourself, in a terminal: hermes
+  publish-guard scan. Local only.
 provides_tools: []
 provides_hooks:
   - pre_tool_call
+config_schema:
+  emails:
+    type: list
+    default: []
+    label: Extra emails to watch for
+    description: >-
+      Emails that must never be published, besides your git user.email (always watched).
+      A JSON list, e.g. ["me@example.com"].
+  extra_terms:
+    type: list
+    default: []
+    label: Extra words to watch for
+    description: >-
+      Names or words (4+ letters) that must never be published, such as your real name.
+      A JSON list, e.g. ["My Name"].
+  ignore_terms:
+    type: list
+    default: []
+    label: Key labels to stop watching
+    description: >-
+      Accounts key labels that are ordinary words and cause false alarms. A JSON list.

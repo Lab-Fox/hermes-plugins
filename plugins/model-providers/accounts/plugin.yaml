@@ -1,0 +1,11 @@
+name: accounts
+kind: model-provider
+version: 2.0.0
+description: >
+  Model-provider half of the Accounts plugin: one key store for every provider
+  with switchable API keys. Registers the free-tier providers (ModelScope, LLM7,
+  OrcaRouter, Groq and more) and switchable keys for built-in ones (NVIDIA,
+  OpenRouter, ...), NanoGPT with subscription / Pay As You Go keys, OpenCode
+  Zen and Go sharing one account, and Zen's free models (opencode-free). The
+  commands, the Desktop key menu and the settings page are in plugins/accounts.
+author: Fox

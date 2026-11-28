@@ -1,6 +1,7 @@
 """NetCrawler plugin registration.
 
-Registers six tools on the ``netcrawler`` toolset and one bundled skill. All the
+Registers the ``netcrawler`` toolset (search, fetch, crawl, extract, corpus, api,
+browse/session/replay over the pack browser) and one bundled skill. All the
 engine code lives under ``core/`` and is Hermes-free; this module is the only
 place that touches ``ctx``.
 """

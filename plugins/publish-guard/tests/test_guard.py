@@ -408,6 +408,16 @@ class HookTest(unittest.TestCase):
                         "hermes publish-guard scan .", "hermes publish-guard list"):
             self.assertIsNone(self.call(command), command)
 
+    def test_inspecting_the_guard_is_not_a_control(self):
+        """Looking at the plugin is not changing it: a pipe or a redirection after the name is shell syntax,
+        never one of its subcommands, so inspection must stay allowed (the state itself stays blocked)."""
+        for command in ("hermes plugins doctor publish-guard 2>&1 | tail -20",
+                        "hermes plugins capabilities publish-guard",
+                        "ls -R ~/.hermes/plugins/publish-guard | head -50",
+                        "cat ~/.hermes/plugins/publish-guard/plugin.yaml",
+                        "grep -rn 'def test' ~/.hermes/plugins/publish-guard/tests"):
+            self.assertIsNone(self.call(command), command)
+
     def test_github_tool_payloads(self):
         decision = guard._on_pre_tool_call(tool_name="mcp_github_create_or_update_file", args={
             "path": "config.py", "content": f"TOKEN = '{FAKE_KEY}'\n", "message": "add config"})

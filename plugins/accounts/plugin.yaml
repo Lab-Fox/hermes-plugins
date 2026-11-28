@@ -1,0 +1,18 @@
+name: accounts
+label: Accounts
+kind: standalone
+version: 2.0.0
+author: Fox
+description: >
+  Save several API keys per provider and switch between them without a
+  terminal. Open the gear icon here (Settings → Plugins → Accounts) to add a key
+  (name it, paste it), choose the key Hermes uses, turn auto-switching on or
+  off, rename or remove keys, and check NanoGPT quota. During a chat, the key
+  menu at the bottom right of the status bar switches keys too.
+  Free providers move to the next key on their own when one hits its limit;
+  NanoGPT and OpenCode are paid, so they switch only when you choose (unless
+  you turn auto-switch on for them). Also adds the free-tier providers to the
+  model picker and NanoGPT image generation. The terminal commands (hermes
+  keys / nanogpt / opencode) and /keys in a chat still work.
+provides_tools: []
+provides_hooks: []

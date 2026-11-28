@@ -47,8 +47,12 @@ _PUBLISH_IN_CODE = re.compile(
     r"api\.github\.com|uploads\.github\.com|gitlab\.[\w.]+/api|api\.bitbucket\.org",
     re.IGNORECASE | re.DOTALL)
 _GUARD_STATE = re.compile(r"plugin-?data[\\/]+publish-?guard|allowed\.json|verified\.json|publish-?guard[\\/]+salt|"
-                          # the agent may run `hermes publish-guard scan` and `list`, none of the other controls
-                          r"publish-?guard\s+(?!scan\b|list\b|--help\b|-h\b)\S|"
+                          # the agent may run `hermes publish-guard scan` and `list`, none of the other controls.
+                          # The word after the name must be alphabetic: a subcommand is a word (`allow`, `forget`,
+                          # and a `$var` that survives normalization), while a pipe or redirection is shell syntax,
+                          # not a control. `ls .../publish-guard | head` and `hermes plugins doctor publish-guard 2>&1`
+                          # only inspect it and must not be refused.
+                          r"publish-?guard\s+(?!scan\b|list\b|--help\b|-h\b)[A-Za-z_]|"
                           r"plugins\s+(disable|remove|uninstall|rm)\s+(\S+\s+)*publish-?guard", re.IGNORECASE)
 
 

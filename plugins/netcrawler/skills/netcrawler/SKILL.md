@@ -47,6 +47,7 @@ cheaper), or for anything requiring a login you do not have.
 | `net_crawl` | `url`, `max_pages`, `max_depth`, `strategy` (bfs/dfs/best-first), `query`, `include`, `exclude`, `wait_s` |
 | `net_status` | `job_id`, `action` (status/list/cancel) |
 | `net_extract` | `url`/`doc_id`, `spec` = `{item, fields}`, `format` (json/csv) |
+| `net_api` | `url`, `endpoint`, `kind` (auto/wp/json), `items_path`, `fields`, `per_page`, `max_pages`, `max_items`, `store` |
 | `net_corpus` | `action` (search/get/sites/stats/export), `query`, `site`, `doc_id` |
 
 ## Procedure
@@ -68,6 +69,12 @@ cheaper), or for anything requiring a login you do not have.
    for lists.
 5. **Reuse.** Before fetching a site again, try `net_corpus(action="sites")` and
    `net_corpus(action="search")` — a previous crawl may already hold it.
+6. **Structured site first.** Before crawling a blog, store or directory, run
+   `net_api(url, max_pages=5)`. WordPress sites are detected from
+   `<link rel="https://api.w.org/">` and served from `/wp-json/wp/v2/posts`;
+   anything else with a JSON list under `/api` is found too. One request carries
+   ~100 records where one HTML page carries one, so this is the cheapest possible
+   crawl — reach for `net_crawl` only when `net_api` returns `no_api`.
 
 ## Choosing parameters
 
@@ -89,6 +96,11 @@ cheaper), or for anything requiring a login you do not have.
   versus `cooling-down`.
 - **`text` in `net_corpus` hits is a snippet.** Use `action="get"` for full
   markdown.
+- **`net_api` stores one document per record**, keyed by the record's own URL
+  (or `?__item=<id>` when the API has none). Search the corpus afterwards; the
+  records are not merged into one page.
+- **`net_api` returning `no_api` is normal** on plain brochure sites. Read
+  `attempts` to see which candidates were probed and why they failed.
 - **A snapshot is not live content.** If `provenance` is `snapshot`, say so when
   reporting facts, and give the snapshot date.
 - **PDF and JS-heavy pages come through `net_fetch`**, not `web_extract`.

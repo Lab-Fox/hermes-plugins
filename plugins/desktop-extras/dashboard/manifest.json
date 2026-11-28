@@ -1,0 +1,10 @@
+{
+  "name": "desktop-extras",
+  "label": "Desktop Extras",
+  "description": "Backend for the Desktop Extras plugin: token, cost and message details for a chat session (the Desktop Context tab)",
+  "icon": "Activity",
+  "version": "2.0.0",
+  "tab": { "path": "/desktop-extras", "hidden": true },
+  "entry": "dist/index.js",
+  "api": "plugin_api.py"
+}
