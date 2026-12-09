@@ -63,6 +63,11 @@ def active_account() -> Account | None:
     return ks.active_key(PROVIDER)
 
 
+def usable_account() -> Account | None:
+    """The account requests go out on (None when none is chosen or it was deleted in Hermes)."""
+    return ks.usable_active(PROVIDER)
+
+
 def account_for_key(key: str) -> Account | None:
     return ks.key_for_secret(PROVIDER, key)
 
@@ -97,12 +102,11 @@ def set_kind(label: str, kind: str) -> Account:
 
 
 def adopt_existing_keys() -> list[Account]:
-    """One-time takeover of keys Hermes already knows.
+    """Take in keys Hermes already holds (NANOGPT_API_KEY, HERMES_CUSTOM_NANOGPT_API_KEY).
 
-    Each legacy env var that holds a key becomes an account pointing at that var
-    (nothing is copied). The provider's credential-pool rows are then removed:
-    the pool rotates to the next key on a billing error, which is exactly the
-    automatic failover this provider must not do by default.
+    Each new one becomes an account with its own copy of the secret, so deleting
+    the key in Hermes's provider settings later does not empty the account. The
+    pool is then rebuilt from the active account (see accounts_keystore.adopt_existing_keys).
     """
     return ks.adopt_existing_keys(PROVIDER)
 
@@ -119,9 +123,14 @@ def cycle_order() -> list[Account]:
 
 
 def adopt_entry(key: str) -> tuple[str, dict]:
-    """Label and row fields for a key adopted from a legacy env var."""
-    kind = detect_kind(key)
-    return _suggest_label(kind), {"kind": kind}
+    """Label and row fields for a key adopted from a legacy env var.
+
+    Adoption runs unasked (at load, and before add/rename/remove), so it never
+    contacts NanoGPT: the kind stays unknown until the user checks the key's quota
+    (``hermes nanogpt status`` or "Check quota"), which records it. An unknown key
+    is never switched to automatically, so it cannot spend a balance by surprise.
+    """
+    return "key", {"kind": KIND_UNKNOWN}
 
 
 def meta_for_new_key(key: str) -> dict:

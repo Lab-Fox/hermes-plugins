@@ -1,7 +1,9 @@
 """Routes for the Desktop key menu, at /api/plugins/accounts/.
 
-No route returns or accepts key material: keys are named by label and shown
-masked. Handlers are plain ``def`` so FastAPI runs them off the event loop.
+No route returns key material: keys are named by label and shown masked. The
+one route that accepts a key is ``POST /add`` (the settings page's add form); it
+goes straight to ``.env`` and is never logged or echoed. Handlers are plain
+``def`` so FastAPI runs them off the event loop.
 
 The menu lists every provider with saved keys, the paid ones (``nanogpt``,
 ``opencode``) included. They come back with ``manual: true`` so the menu can
@@ -119,6 +121,8 @@ def _provider_row(store, name: str, label: str) -> dict[str, Any]:
     using = next((k.label for k in store.cycle_order(name) if k.label not in resting), "")
     return {
         "name": name, "auto": store.auto_cycle(name), "using": using,
+        # Keys saved but none chosen (or the chosen one was deleted in Hermes): not "all limited".
+        "none_chosen": bool(keys) and not store.cycle_order(name),
         "manual": not store.policy(name).auto_default,
         "label": label,
         "keys": [{"label": k.label, "masked": k.masked, "active": k.active, "skip": k.skip,
@@ -241,6 +245,9 @@ def _add(body: AddBody) -> str:
     if name == "nanogpt" and body.kind in _NANOGPT_KINDS:
         meta = {"kind": body.kind}  # chosen by hand: NanoGPT is not asked
     key = store.add_key(name, body.label, secret, meta)
+    if key.active:
+        # A provider's first key: load its model list now, as `use` does, so the picker has models.
+        commands._refresh_catalogs(store.pool_providers(name))
     first = " It is the one Hermes starts with." if key.active else ""
     return f"Saved {name} key '{key.label}' ({key.masked}).{first}"
 
@@ -278,7 +285,11 @@ def remove(body: LabelBody):
     def run():
         store = commands._keys()
         name = _named(body.provider)
-        return f"Removed {name} key '{store.remove_key(name, body.label).label}'."
+        message = f"Removed {name} key '{store.remove_key(name, body.label).label}'."
+        if store.list_keys(name) and store.active_key(name) is None:
+            # Paid providers never move onto another key by themselves (see _fallback_label).
+            message += " No key is in use for it now: choose one with 'Use this key'."
+        return message
     return _done(_guard(run))
 
 
@@ -325,3 +336,188 @@ def opencode_free():
     """The OpenCode Zen free models (no account, no key sent), on click only."""
     oc = _load_sibling("_accounts_plugin_opencode_commands", "opencode_commands.py")
     return {"message": oc.render_free()}
+
+
+# ── Settings → Plugins → Accounts → Model settings ───────────────────────────
+# Context window, max output, sampling (temperature, top_p, ...) and, on NanoGPT, the provider
+# that serves the model. The store and the request hook are accounts_models in the model-provider
+# half. Nothing here contacts a provider except the two NanoGPT lookups the page asks for (the
+# public model catalog and one model's provider list); no key is sent with either.
+
+
+def _models_cfg():
+    return commands._module("accounts_models")
+
+
+def _session_model(session_id: str) -> tuple[str, str]:
+    if not session_id:
+        return "", ""
+    try:
+        from hermes_state import SessionDB
+
+        db = SessionDB()
+        try:
+            resolved = db.resolve_session_id(session_id) or session_id
+            row = db.get_session(db.get_compression_tip(resolved) or resolved) or {}
+        finally:
+            db.close()
+        return str(row.get("billing_provider") or "").strip().lower(), str(row.get("model") or "").strip()
+    except Exception:
+        return "", ""
+
+
+def _default_model() -> tuple[str, str, str]:
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config().get("model") or {}
+        if isinstance(cfg, str):
+            return "", cfg, ""
+        return (str(cfg.get("provider") or "").strip().lower(), str(cfg.get("default") or "").strip(),
+                str(cfg.get("base_url") or "").strip())
+    except Exception:
+        return "", "", ""
+
+
+def _hermes_context(provider: str, model: str) -> int | None:
+    """What Hermes resolves for the model (overrides included), within 4 seconds."""
+    import concurrent.futures
+
+    def resolve():
+        from agent.model_metadata import get_model_context_length
+        from providers import get_provider_profile
+
+        profile = get_provider_profile(provider)
+        base_url = getattr(profile, "base_url", "") if profile else ""
+        return get_model_context_length(model, base_url=base_url or "", provider=provider)
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="accounts-ctx")
+    try:
+        return pool.submit(resolve).result(timeout=4)
+    except Exception:
+        return None
+    finally:
+        pool.shutdown(wait=False)
+
+
+def build_model_settings(provider: str = "", model: str = "", session: str = "") -> dict[str, Any]:
+    cfg = _models_cfg()
+    current_provider, current_model = _session_model(session)
+    default_provider, default_model, _ = _default_model()
+    if not current_model:
+        current_provider, current_model = default_provider, default_model
+    provider = (provider or current_provider or default_provider).strip().lower()
+    model = (model or current_model).strip()
+    if provider and not model:
+        model = default_model if provider == default_provider else ""
+    own, default = cfg.saved(provider, model) if model else ({}, cfg.saved("", "")[1])
+    override = cfg.context_override(provider, model) if model else None
+    row = cfg.nanogpt_model(model) if provider == cfg.NANOGPT and model else None
+    resolved = _hermes_context(provider, model) if provider and model else None
+    detected: dict[str, Any] = {
+        "context": (row or {}).get("context") or (resolved if not override else None),
+        "context_source": "NanoGPT" if row and row.get("context") else "Hermes",
+        "effective_context": resolved,
+        "auto_max_output": cfg.auto_max_output(provider, model) if model else None,
+        "model_max_output": cfg.model_output_ceiling(provider, model) if model else None,
+        "effective_max_output": cfg.max_output(provider, model) if model else None,
+    }
+    if row:
+        detected.update(name=row.get("name"), reasoning_efforts=row.get("reasoning_efforts") or [],
+                        vision=row.get("vision"), tools=row.get("tools"),
+                        subscription=row.get("subscription"), pricing=row.get("pricing") or {})
+    active_kind = ""
+    if provider == cfg.NANOGPT:
+        key = commands._keys().usable_active("nanogpt")
+        active_kind = key.kind if key else ""
+    return {
+        "provider": provider, "model": model,
+        "current": {"provider": current_provider, "model": current_model},
+        "default_model": {"provider": default_provider, "model": default_model},
+        "detected": detected,
+        "context_override": override,
+        "saved": own, "defaults": default,
+        "fields": [{"name": n, "low": lo, "high": hi, "whole": kind is int} for n, (lo, hi, kind) in cfg.SAMPLING.items()],
+        "nanogpt": {"active_key_kind": active_kind, "catalog_age": cfg.catalog_age(),
+                    "catalog_known": bool(cfg.catalog())} if provider == cfg.NANOGPT else None,
+        "now": time.time(),
+    }
+
+
+class ModelSettingsBody(BaseModel):
+    provider: str = ""
+    model: str = ""
+    scope: str = "model"                # model | default
+    values: dict = {}
+    context_window: int | None = None   # model scope; None = Auto
+    set_context: bool = False           # only then is context_window applied
+
+
+def _models_guard(fn, *args):
+    cfg = _models_cfg()
+    try:
+        return fn(*args)
+    except cfg.SettingsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/model-settings")
+def model_settings(provider: str = Query("", max_length=80), model: str = Query("", max_length=300),
+                   session: str = Query("", max_length=200)):
+    return build_model_settings(provider, model, session)
+
+
+@router.post("/model-settings")
+def save_model_settings(body: ModelSettingsBody):
+    cfg = _models_cfg()
+    provider, model = body.provider.strip().lower(), body.model.strip()
+
+    def run():
+        cfg.save_settings(provider, model, body.scope, body.values or {})
+        if body.scope == "model" and body.set_context and provider and model:
+            cfg.set_context_override(provider, model, body.context_window)
+    _models_guard(run)
+    return {"message": "Saved. New requests use it at once.", **build_model_settings(provider, model)}
+
+
+@router.get("/model-settings/models")
+def model_settings_models(provider: str = Query("", max_length=80)):
+    """Model ids for the page's model field: NanoGPT's catalog, else Hermes's cached list (no network)."""
+    cfg = _models_cfg()
+    name = provider.strip().lower()
+    if name == cfg.NANOGPT:
+        rows = cfg.catalog()
+        seen, items = set(), []
+        for mid, row in sorted(rows.items()):
+            if row["id"] in seen:
+                continue
+            seen.add(row["id"])
+            items.append({"id": row["id"], "name": row.get("name") or row["id"],
+                          "context": row.get("context"), "subscription": row.get("subscription")})
+        return {"provider": name, "models": items}
+    try:
+        from hermes_cli.models import cached_provider_model_ids
+
+        ids = cached_provider_model_ids(name) or []
+    except Exception:
+        ids = []
+    return {"provider": name, "models": [{"id": i, "name": i} for i in ids[:2000]]}
+
+
+@router.get("/nanogpt/providers")
+def nanogpt_model_providers(model: str = Query(..., max_length=300), refresh: bool = False):
+    """Who serves one NanoGPT model, with prices and limits: one public request, on click only."""
+    cfg = _models_cfg()
+    try:
+        return cfg.nanogpt_providers(model, refresh=refresh)
+    except cfg.SettingsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 - say what failed; the page keeps working
+        raise HTTPException(status_code=502, detail=f"NanoGPT did not answer the provider list ({exc}).") from exc
+
+
+@router.post("/nanogpt/catalog/refresh")
+def nanogpt_catalog_refresh():
+    """Re-read NanoGPT's public model catalog now (context windows, output limits, reasoning levels)."""
+    ok = _models_cfg().refresh_catalog()
+    return {"ok": ok, "message": "NanoGPT's model list is up to date." if ok else "NanoGPT's model list could not be read; the saved copy stays."}

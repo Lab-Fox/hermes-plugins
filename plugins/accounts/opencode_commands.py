@@ -74,6 +74,8 @@ def render_list() -> str:
                 "(Free Zen models need no account: hermes opencode free)")
     lines = ["OpenCode accounts (* = active):"]
     lines += [f"  {'*' if r.active else ' '} {r.label:<14} {r.masked}" for r in rows]
+    if store.usable_account() is None:
+        lines.append("No account chosen: OpenCode requests stop until you pick one with: hermes opencode use <label>")
     if adopted:
         lines.append("Imported from .env: " + ", ".join(a.label for a in adopted)
                      + ". Rename with: hermes opencode rename <old> <new>")

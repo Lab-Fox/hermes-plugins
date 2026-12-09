@@ -17,7 +17,7 @@ const STUBS = {
     export const host = { state: {}, notify: m => globalThis.__notes.push(m), notifyError: e => globalThis.__notes.push(e) }
     export const useValue = store => store?.get?.()
     export const useQuery = () => ({ data: globalThis.__data, refetch: () => {} })
-    export const useQueryClient = () => ({ setQueryData: () => {}, invalidateQueries: () => {} })
+    export const useQueryClient = () => ({ setQueryData: () => {}, invalidateQueries: q => globalThis.__invalidated.push(q.queryKey) })
     export const Button = 'Button', Input = 'Input', Switch = 'Switch', ToggleRow = 'ToggleRow'
     export const DropdownMenu = 'DropdownMenu', DropdownMenuContent = 'DropdownMenuContent', DropdownMenuItem = 'DropdownMenuItem'
     export const DropdownMenuSeparator = 'DropdownMenuSeparator', DropdownMenuTrigger = 'DropdownMenuTrigger'
@@ -83,6 +83,7 @@ const DATA = {
 
 async function page() {
   globalThis.__notes = []
+  globalThis.__invalidated = []
   globalThis.__data = DATA
   const plugin = await loadPlugin()
   const ctx = fakeCtx()
@@ -142,4 +143,13 @@ test('every card offers an add form with a password field; it posts the provider
   } finally {
     globalThis.__openAll = false
   }
+})
+
+test('a change made on the page refreshes the chat model picker, so a first key shows its provider at once', async () => {
+  const { nodes } = await page()
+  const use = buttons(nodes, 'Use this key')
+  assert.ok(use.length > 0)
+  await use[0].props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.ok(globalThis.__invalidated.some(key => JSON.stringify(key) === '["model-options"]'))
 })

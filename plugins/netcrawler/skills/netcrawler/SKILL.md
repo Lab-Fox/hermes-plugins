@@ -49,6 +49,7 @@ cheaper), or for anything requiring a login you do not have.
 | `net_extract` | `url`/`doc_id`, `spec` = `{item, fields}`, `format` (json/csv) |
 | `net_api` | `url`, `endpoint`, `kind` (auto/wp/json), `items_path`, `fields`, `per_page`, `max_pages`, `max_items`, `store` |
 | `net_corpus` | `action` (search/get/sites/stats/export), `query`, `site`, `doc_id` |
+| `net_probe` | `mode` (matrix/endpoints/jwt); matrix: `url`+`paths` or `template`+`values`, `range_bytes`, `follow`; endpoints: `url`, `max_scripts`; jwt: `token`, `wordlist`; all: `headers`, `referer` |
 
 ## Procedure
 
@@ -75,6 +76,18 @@ cheaper), or for anything requiring a login you do not have.
    anything else with a JSON list under `/api` is found too. One request carries
    ~100 records where one HTML page carries one, so this is the cheapest possible
    crawl — reach for `net_crawl` only when `net_api` returns `no_api`.
+
+7. **Probing a paywall or an API surface.** Three moves, in order:
+   - `net_probe(mode="endpoints", url=page)` → the API paths its bundles call.
+     That list is the attack surface; read it before guessing URLs.
+   - `net_probe(mode="matrix", url=teaser_url, paths=[...siblings...])` → a
+     status table. A 404 wall is evidence; a 206 sibling is a hole. Point it at
+     media only with `range_bytes` set (default 1 KB).
+   - `net_probe(mode="jwt", token=..., wordlist=[...])` → alg, claims, expiry,
+     and whether the signature is a guessable HS256 secret. A hit means you can
+     mint your own claims.
+   Pass `headers=["Cookie: ..."]` or `["Authorization: Bearer ..."]` to re-run
+   any of it as a logged-in identity and diff guest vs member.
 
 ## Choosing parameters
 
@@ -106,6 +119,14 @@ cheaper), or for anything requiring a login you do not have.
 - **PDF and JS-heavy pages come through `net_fetch`**, not `web_extract`.
 - **Corpus is local and private.** Never paste its contents into an external
   service unless the user asked.
+- **`net_probe(mode="endpoints")` only sees bundles the page loads.** A player
+  or checkout bundle often arrives after a click; render the interaction first
+  (`net_browse` lists the network flows) and feed the bundle URLs in by hand.
+- **A JWT secret miss proves nothing.** `crack_hs256` returning `secret: null`
+  rules out that wordlist, not the signature. Say "not in the list", never
+  "unforgeable".
+- **Never point `matrix` at a large file with `range_bytes=0`.** The server may
+  answer 200 and stream the whole thing; keep the default 1 KB slice.
 
 ## Verification
 

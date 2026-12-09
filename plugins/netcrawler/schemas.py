@@ -321,5 +321,67 @@ NET_REPLAY = {
     },
 }
 
+NET_PROBE = {
+    "name": "net_probe",
+    "description": (
+        "Recon on a site's edges — the three moves a paywall/API audit needs, none of which "
+        "is 'fetch a page'. mode='matrix' issues a ranged GET against N URL variants "
+        "(base + paths, or a {value} template) and returns a status/size/type/redirect table, "
+        "so 'the teaser is public' and 'the scene is public' stop being the same claim. "
+        "mode='endpoints' pulls the page's script bundles and mines them for API paths — "
+        "that list is the attack surface. mode='jwt' decodes a token (alg, claims, expiry) "
+        "and, given a wordlist, tests an HS256 signature for a guessable secret. "
+        "Send auth with headers=['Cookie: <name>=<value>'] or ['Authorization: Bearer <token>'] to probe as "
+        "a logged-in user."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "mode": {
+                "type": "string",
+                "enum": ["matrix", "endpoints", "jwt"],
+                "description": "matrix = URL variant table; endpoints = JS bundle harvest; jwt = decode/crack.",
+            },
+            "url": {
+                "type": "string",
+                "description": "matrix: base URL (a file URL's directory is used). endpoints: page URL.",
+            },
+            "paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "matrix: relative paths or absolute URLs to test against the base.",
+            },
+            "template": {
+                "type": "string",
+                "description": "matrix: full URL with {value} placeholder, expanded once per value.",
+            },
+            "values": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "matrix: values substituted into template.",
+            },
+            "headers": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Headers as 'Name: value' strings, applied to every request.",
+            },
+            "referer": {"type": "string", "description": "Referer to send (some CDNs gate on it)."},
+            "range_bytes": {
+                "type": "integer",
+                "description": "Bytes requested per variant (default 1024). 0 sends no Range header.",
+            },
+            "follow": {"type": "boolean", "description": "Follow redirects (default true)."},
+            "max_scripts": {"type": "integer", "description": "endpoints: bundle cap (default 25)."},
+            "token": {"type": "string", "description": "jwt: the token to inspect."},
+            "wordlist": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "jwt: candidate HS256 secrets to test.",
+            },
+        },
+        "required": ["mode"],
+    },
+}
+
 ALL = [NET_SEARCH, NET_FETCH, NET_CRAWL, NET_STATUS, NET_EXTRACT, NET_CORPUS,
-       NET_BROWSE, NET_SESSION, NET_REPLAY]
+       NET_BROWSE, NET_SESSION, NET_REPLAY, NET_PROBE]

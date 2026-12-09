@@ -29,7 +29,9 @@ class OpenCodeStoreCase(StoreCase):
     def test_adopts_builtin_env_keys_once_and_empties_the_pools(self):
         self.env.update({"OPENCODE_ZEN_API_KEY": "oc-same", "OPENCODE_GO_API_KEY": "oc-same"})
         adopted = store.adopt_existing_keys()
-        self.assertEqual([(a.label, a.env_var) for a in adopted], [("main", "OPENCODE_ZEN_API_KEY")])
+        self.assertEqual([(a.label, a.env_var) for a in adopted], [("main", "OPENCODE_API_KEY_MAIN")])
+        self.assertEqual(self.env["OPENCODE_API_KEY_MAIN"], "oc-same")
+        self.assertEqual(self.env["OPENCODE_ZEN_API_KEY"], "oc-same")
         self.assertEqual(self.pool_drops, 1)
         self.assertEqual(store.adopt_existing_keys(), [])
 

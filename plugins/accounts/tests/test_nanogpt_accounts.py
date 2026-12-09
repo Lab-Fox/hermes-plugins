@@ -42,15 +42,20 @@ class NanoGPTStoreCase(StoreCase):
         store.use_account("paygo")
         self.assertEqual((store.active_account().label, store.active_account().key), ("paygo", "sk-pay"))
 
-    def test_adopts_existing_env_keys_without_copying_them_and_empties_the_pool(self):
+    def test_adopts_existing_env_keys_into_their_own_vars_without_asking_nanogpt(self):
         self.env.update({"NANOGPT_API_KEY": "sk-sub", "HERMES_CUSTOM_NANOGPT_API_KEY": "sk-pay"})
         self.usage.update({"sk-sub": SUB_USAGE, "sk-pay": PAYGO_USAGE})
+        asked = []
+        self.patch(store, "detect_kind", lambda key: asked.append(key) or "paygo")
         adopted = store.adopt_existing_keys()
         self.assertEqual({a.label: a.env_var for a in adopted},
-                         {"sub": "NANOGPT_API_KEY", "paygo": "HERMES_CUSTOM_NANOGPT_API_KEY"})
+                         {"key": "NANOGPT_API_KEY_KEY", "key2": "NANOGPT_API_KEY_KEY2"})
+        self.assertEqual({a.label: a.kind for a in adopted}, {"key": "unknown", "key2": "unknown"})
+        self.assertEqual(asked, [])  # adoption runs unasked: it never contacts NanoGPT
+        self.assertEqual(self.env["NANOGPT_API_KEY"], "sk-sub")  # Hermes's vars keep their values
         self.assertEqual(self.pool_drops, 1)
         self.assertEqual(store.adopt_existing_keys(), [])  # second run adopts nothing new
-        self.assertEqual(len(self.env), 2)
+        self.assertEqual(len(self.env), 4)
 
     def test_removing_adopted_account_keeps_the_original_env_var(self):
         self.env["NANOGPT_API_KEY"] = "sk-sub"

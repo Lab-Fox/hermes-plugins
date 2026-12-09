@@ -149,6 +149,15 @@ class SettingsPageCase(_ApiCase):
         with self.assertRaises(self.api.HTTPException):
             self.api.models(self.api.ModelsBody(mode="sometimes"))
 
+    def test_removing_the_active_paid_key_says_none_is_chosen(self):
+        keystore.add_key("opencode", "spare", "oc-spare-key")
+        result = self.api.remove(self.api.LabelBody(provider="opencode", label="personal"))
+        row = self.provider(result, "opencode")
+        self.assertTrue(row["none_chosen"])
+        self.assertEqual(row["using"], "")
+        self.assertIn("No key is in use", result["message"])
+        self.assertFalse(self.provider(result, "groq")["none_chosen"])
+
     def test_use_and_auto_from_the_page_return_the_page(self):
         result = self.api.settings_use(self.api.UseBody(provider="nanogpt", label="paygo"))
         self.assertEqual(self.provider(result, "nanogpt")["using"], "paygo")
@@ -162,6 +171,53 @@ class SettingsPageCase(_ApiCase):
         self.assertEqual(self.api.nanogpt_check(self.api.LabelBody(provider="nanogpt", label="sub"))["message"],
                          "status for sub")
 
+
+
+@unittest.skipIf(fastapi is None, "fastapi is not installed")
+class ModelSettingsPageCase(_ApiCase):
+    def setUp(self):
+        super().setUp()
+        import accounts_models as models
+
+        self.models = models
+        catalog = {"minimax/minimax-m4": {"id": "minimax/minimax-m4", "name": "MiniMax M4", "context": 1_000_000,
+                                          "max_output": 524_288, "reasoning_efforts": [], "subscription": True, "pricing": {}}}
+        self.patch(models, "catalog", lambda stale_ok=True: catalog)
+        models._settings_cache.clear()
+        self.patch(self.api, "_hermes_context", lambda provider, model: 777)
+        self.patch(self.api, "_session_model", lambda sid: ("nanogpt", "minimax/minimax-m4") if sid else ("", ""))
+        self.patch(self.api, "_default_model", lambda: ("nanogpt", "deepseek/x", ""))
+        self.overrides = {}
+        self.patch(models, "context_override", lambda p, m: self.overrides.get((p, m)))
+        self.patch(models, "set_context_override", lambda p, m, v: self.overrides.__setitem__((p, m), v) if v else self.overrides.pop((p, m), None))
+
+    def test_page_opens_on_the_chats_model_with_nanogpts_limits(self):
+        page = self.api.model_settings(provider="", model="", session="s1")
+        self.assertEqual((page["provider"], page["model"]), ("nanogpt", "minimax/minimax-m4"))
+        self.assertEqual(page["detected"]["context"], 1_000_000)
+        self.assertEqual(page["detected"]["context_source"], "NanoGPT")
+        self.assertEqual(page["detected"]["auto_max_output"], 65_536)
+        self.assertEqual(page["nanogpt"]["active_key_kind"], "subscription")  # the "sub" account is active
+        self.assertEqual(self.api.model_settings(provider="", model="", session="")["model"], "deepseek/x")
+
+    def test_save_keeps_values_and_the_context_override(self):
+        body = self.api.ModelSettingsBody(provider="nanogpt", model="minimax/minimax-m4", scope="model",
+                                          values={"max_output": 90000, "sampling": {"temperature": 0.4},
+                                                  "nanogpt_provider": {"id": "novita"}},
+                                          context_window=300000, set_context=True)
+        page = self.api.save_model_settings(body)
+        self.assertEqual(page["saved"]["max_output"], 90000)
+        self.assertEqual(page["saved"]["nanogpt_provider"], {"id": "novita", "strict": False})
+        self.assertEqual(self.overrides[("nanogpt", "minimax/minimax-m4")], 300000)
+        page = self.api.save_model_settings(self.api.ModelSettingsBody(
+            provider="nanogpt", model="minimax/minimax-m4", values={}, context_window=None, set_context=True))
+        self.assertEqual(page["saved"], {})
+        self.assertNotIn(("nanogpt", "minimax/minimax-m4"), self.overrides)
+
+    def test_bad_values_are_400s(self):
+        with self.assertRaises(self.api.HTTPException):
+            self.api.save_model_settings(self.api.ModelSettingsBody(
+                provider="nanogpt", model="m", values={"sampling": {"temperature": 9}}))
 
 if __name__ == "__main__":
     unittest.main()

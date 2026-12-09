@@ -27,6 +27,7 @@ A provider with no saved keys is left exactly as Hermes ships it.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import logging
@@ -54,8 +55,9 @@ LEGACY_ENV_VARS: dict[str, tuple[str, ...]] = {}
 # (model picker, "explicitly configured" checks, OpenRouter's key lookup). The
 # active key is copied into it on every switch; saved keys each keep their own
 # separate var, so nothing is lost when the copy is overwritten. Only the
-# free-tier providers use this: NanoGPT and OpenCode resolve the active key
-# themselves.
+# free-tier providers use this. NanoGPT and OpenCode resolve the active key
+# themselves and reach the model pickers through their credential pool, which
+# always holds the active key (accounts/__init__.py, seed_pool_credentials).
 ENV_MIRROR: dict[str, str] = {}
 
 
@@ -166,11 +168,12 @@ def _sync_mirror(provider: str) -> None:
     if not mirror:
         return
     key = active_key(provider)
-    if key is None:
-        # Last key removed: a leftover copy would keep the provider listed with a dead key.
+    if key is None or not key.secret:
+        # No key to start with: a leftover copy would keep the provider listed with a
+        # dead or removed key. (Its value was taken in as a saved key before this runs.)
         if read_secret(mirror):
             _delete_secret(mirror)
-    elif key.secret and read_secret(mirror) != key.secret:
+    elif read_secret(mirror) != key.secret:
         _write_secret(mirror, key.secret)
 
 
@@ -200,6 +203,16 @@ def _write_secret(env_var: str, value: str) -> None:
     save_env_value(env_var, value)
 
 
+def _in_dotenv(env_var: str) -> str:
+    """The value ``.env`` itself holds for *env_var* (no fallback to the process environment)."""
+    try:
+        from hermes_cli.config import load_env
+
+        return str(load_env().get(env_var) or "")
+    except Exception:
+        return ""
+
+
 def _delete_secret(env_var: str) -> None:
     from hermes_cli.config import remove_env_value
 
@@ -223,6 +236,30 @@ def _drop_pool_rows(provider: str) -> int:
                 if pool.remove_index(1) is None:
                     break
                 removed += 1
+        except Exception:
+            continue
+    return removed
+
+
+def _drop_foreign_rows(provider: str) -> int:
+    """Remove pool rows that Accounts does not seed (added on Hermes's credentials page, say).
+
+    Rows Accounts seeds keep their state, so a key Hermes is resting after a limit
+    stays resting when another Hermes process starts.
+    """
+    wanted = {f"env:{key.env_var}" for key in cycle_order(provider)}
+    removed = 0
+    for pool_name in pool_providers(provider):
+        try:
+            from agent.credential_pool import load_pool
+
+            pool = load_pool(pool_name)
+            index = 1
+            for entry in list(pool.entries()):
+                if entry.source in wanted or pool.remove_index(index) is None:
+                    index += 1
+                else:
+                    removed += 1
         except Exception:
             continue
     return removed
@@ -381,8 +418,10 @@ def cycle_order(provider: str) -> list[Key]:
     whose kind the provider's policy never switches to.
     """
     name = section_for(provider)
-    keys = [k for k in list_keys(name) if k.secret]
+    keys = [k for k in list_keys(name) if k.secret and not _withdrawn(name, k)]
     active = [k for k in keys if k.active]
+    if not active and not POLICIES.get(name, _DEFAULT_POLICY).auto_default:
+        return []  # paid and no key chosen: requests stop until the user picks one
     if not auto_cycle(name):
         return active
     start = keys.index(active[0]) if active else 0
@@ -403,11 +442,230 @@ def set_show_paid(on: bool) -> None:
 
 
 def sync_all() -> None:
-    """Make Hermes's own env var for every provider with saved keys hold the active key."""
+    """Runs at every plugin load, for every provider with saved keys:
+
+    1. rows still pointing at a var Hermes's own settings can delete get their own var;
+    2. a key newly typed into Hermes's provider settings is taken in (adopt_existing_keys),
+       and a paid key that was only ever taken in from there, and was deleted there since,
+       is let go (_withdraw_deleted);
+    3. an active key whose secret is gone falls back to one the provider's policy allows;
+    4. free-tier providers get their own env var set to the active key (the mirror).
+
+    For the paid providers, pool rows Accounts did not put there (Hermes's
+    credentials page) are removed, so Hermes cannot rotate onto a key that spends
+    money; the rows Accounts seeds keep their rate-limit state.
+    """
     for provider in providers_with_keys():
-        if provider in ENV_MIRROR:
-            adopt_existing_keys(provider)
+        try:
+            _repoint_hermes_vars(provider)
+            adopt_existing_keys(provider, at_start=True)
+            _repair_active(provider)
             _sync_mirror(provider)
+        except KeyError_:
+            continue  # one provider's store problem must not stop the others
+
+
+def _hermes_vars(name: str) -> set[str]:
+    """Env vars Hermes itself reads (or its settings write) for section *name*."""
+    rules = POLICIES.get(name, _DEFAULT_POLICY)
+    found = set(LEGACY_ENV_VARS.get(name) or ()) | set(rules.legacy_env_vars)
+    if ENV_MIRROR.get(name):
+        found.add(ENV_MIRROR[name])
+    return found
+
+
+def _own_env(section: dict, name: str, label: str) -> str:
+    """A var for *label* that no saved row uses yet."""
+    used = {str(row.get("env")) for row in section["keys"].values() if isinstance(row, dict)}
+    env_var, n = _env_name(name, label), 2
+    while env_var in used:
+        env_var, n = _env_name(name, f"{label}_{n}"), n + 1
+    return env_var
+
+
+def _repoint_hermes_vars(provider: str) -> int:
+    """Give rows that point at a Hermes var (adopted before 2.0.1) a var of their own.
+
+    Hermes's provider settings delete their var when the user removes a key there;
+    a saved key pointing at it would lose its secret. The secret is copied, the
+    Hermes var keeps its value.
+    """
+    name = section_for(provider)
+    hermes = _hermes_vars(name)
+    data = _mutable()
+    section = _section(data, name)
+    moved = 0
+    for label, row in section["keys"].items():
+        if not isinstance(row, dict) or str(row.get("env")) not in hermes:
+            continue
+        secret = read_secret(str(row["env"]))
+        if not secret:
+            continue  # already gone: _repair_active deals with an empty active key
+        env_var = _own_env(section, name, label)
+        _write_secret(env_var, secret)
+        row["from"] = row["env"]
+        row["env"] = env_var
+        row["own"] = True
+        moved += 1
+    if moved:
+        _save(data)
+        _drop_pool_rows(name)
+    return moved
+
+
+def _fallback_label(name: str) -> str:
+    """The key to start with when the active one is gone, or "" to leave the choice to the user.
+
+    Free tiers: the first saved key with a secret, keys not left out of
+    auto-switching first. NanoGPT: only a subscription-only key that is not left
+    out (a key that could spend the balance is never chosen by itself). Other paid
+    providers (OpenCode): only a sole remaining key, as a first key is.
+    """
+    rules = POLICIES.get(name, _DEFAULT_POLICY)
+    usable = [k for k in list_keys(name) if k.secret and not _withdrawn(name, k)]
+    if rules.auto_default:
+        pick = next((k for k in usable if not k.skip), None) or (usable[0] if usable else None)
+    elif rules.auto_only_kinds is not None:
+        pick = next((k for k in usable if not k.skip and k.kind in rules.auto_only_kinds), None)
+    else:
+        pick = usable[0] if len(usable) == 1 else None
+    return pick.label if pick else ""
+
+
+def _repair_active(provider: str) -> Key | None:
+    """When the active key's secret is gone, start with another key the policy allows (_fallback_label)."""
+    name = section_for(provider)
+    current = active_key(name)
+    if current is not None and current.secret and not _withdrawn(name, current):
+        return None
+    choice = _fallback_label(name)
+    if not choice or (current is not None and choice == current.label):
+        return None
+    data = _mutable()
+    _section(data, name)["active"] = choice
+    _save(data)
+    _drop_pool_rows(name)
+    return get_key(name, choice)
+
+
+# ── Keys deleted elsewhere ────────────────────────────────────────────────────
+
+
+def _fingerprint(secret: str) -> str:
+    """A one-way tag for a removed secret, so it is not taken in again. Not key material."""
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()[:24]
+
+
+_MAX_DISMISSED = 100
+
+
+def _is_suppressed(name: str, env_var: str) -> bool:
+    try:
+        from hermes_cli.auth import is_source_suppressed
+    except Exception:
+        return False
+    for pool_name in pool_providers(name):
+        try:
+            if is_source_suppressed(pool_name, f"env:{env_var}"):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _withdrawn(name: str, key: Key) -> bool:
+    """A paid key that was only ever taken in from a Hermes var, which the user then
+    deleted in Hermes's provider settings (the var is gone and Hermes suppressed it).
+
+    Paid providers only: deleting a NanoGPT or OpenCode key in Hermes must stop it
+    spending, as it did before Accounts kept copies. Keys added in Accounts have no
+    ``from`` and are never withdrawn.
+    """
+    source = key.meta.get("from")
+    if not source or POLICIES.get(name, _DEFAULT_POLICY).auto_default:
+        return False
+    if read_secret(str(source)):
+        return False
+    if _held_elsewhere(name, key):
+        return False  # e.g. OpenCode's Zen entry deleted while its Go entry keeps the same key
+    return _is_suppressed(name, str(source))
+
+
+def _held_elsewhere(name: str, key: Key) -> str:
+    """Another Hermes var for *name* that still holds *key*'s secret, or ""."""
+    secret = key.secret
+    if not secret:
+        return ""
+    return next((v for v in sorted(_hermes_vars(name)) if v != key.meta.get("from") and read_secret(v) == secret), "")
+
+
+NO_ACTIVE_KEY = ("", "accounts: no key chosen")
+
+
+def usable_active(provider: str) -> Key | None:
+    """The active key when requests may go out on it: it has a secret and was not withdrawn."""
+    key = active_key(provider)
+    if key is None or not key.secret or _withdrawn(section_for(provider), key):
+        return None
+    return key
+
+
+def _withdraw_deleted(name: str) -> list[str]:
+    """Let go of withdrawn keys (see _withdrawn): forget them and delete their copies.
+
+    A key whose Hermes var was emptied while another Hermes var still holds it
+    keeps its label, kind and place: its ``from`` moves to that var.
+    """
+    moves = {}
+    for key in list_keys(name):
+        source = key.meta.get("from")
+        if source and not read_secret(str(source)):
+            other = _held_elsewhere(name, key)
+            if other:
+                moves[key.label] = other
+    if moves:
+        data = _mutable()
+        for label, other in moves.items():
+            _section(data, name)["keys"][label]["from"] = other
+        _save(data)
+    gone = [k for k in list_keys(name) if _withdrawn(name, k)]
+    if not gone:
+        return []
+    data = _mutable()
+    section = _section(data, name)
+    for key in gone:
+        section["keys"].pop(key.label, None)
+        if key.meta.get("own"):
+            _delete_secret(key.env_var)
+    if section["active"] not in section["keys"]:
+        section["active"] = ""
+    _save(data)
+    if not section["active"]:
+        label = _fallback_label(name)
+        if label:
+            data = _mutable()
+            _section(data, name)["active"] = label
+            _save(data)
+    _drop_pool_rows(name)
+    return [k.label for k in gone]
+
+
+def _unsuppress(name: str, env_var: str) -> None:
+    """Undo a Hermes suppression of this plugin's own var, so the pool seeds it again.
+
+    Hermes suppresses a pool source when the user removes it (``hermes auth remove``
+    or a delete in provider settings); a key the user then adds or picks here again
+    must count.
+    """
+    try:
+        from hermes_cli.auth import unsuppress_credential_source
+    except Exception:
+        return
+    for pool_name in pool_providers(name):
+        try:
+            unsuppress_credential_source(pool_name, f"env:{env_var}")
+        except Exception:
+            continue
 
 
 def get_key(provider: str, label: str) -> Key:
@@ -457,40 +715,62 @@ def _free_label(taken, base: str) -> str:
     return label
 
 
-def adopt_existing_keys(provider: str) -> list[Key]:
+def adopt_existing_keys(provider: str, at_start: bool = False) -> list[Key]:
     """Take over the keys Hermes already has for *provider*, then empty its pool.
 
-    Each env var Hermes reads for the provider that holds a key becomes a saved
-    key pointing at that var (nothing is copied or moved, except out of a mirror
-    var, which every switch overwrites).
+    Each env var Hermes reads for the provider that holds a key it does not know
+    yet becomes a saved key. The secret is copied into a var of its own: Hermes's
+    provider settings delete their var when a key is removed there, and a mirror
+    var is overwritten on every switch. The Hermes var keeps its value.
+
+    A new key found in a free-tier provider's mirror var was typed into Hermes's
+    provider settings after Accounts set it: it becomes the active key, as the
+    user's latest choice. Paid providers (NanoGPT, OpenCode) never switch keys by
+    themselves: a new key there is saved but only made active if none is.
+    Adoption never contacts a provider (NanoGPT's billing kind is left to detect).
+    A key the user removed in Accounts is not taken in again (its fingerprint is
+    kept in the section's ``dismissed`` list), and a paid key deleted in Hermes's
+    settings since it was taken in is let go first.
+
+    *at_start* (sync_all, run by every Hermes process): a paid pool is not emptied
+    unless something changed; only rows Accounts did not put there are removed.
     """
     name = section_for(provider)
     rules = POLICIES.get(name, _DEFAULT_POLICY)
+    withdrawn = _withdraw_deleted(name)
     adopted: list[Key] = []
     data = _mutable()
     section = _section(data, name)
     known_envs = {str(row.get("env")) for row in section["keys"].values() if isinstance(row, dict)}
     seen = {k.secret for k in list_keys(name) if k.secret}
+    dismissed = set(section.get("dismissed") or ())
     for env_var in LEGACY_ENV_VARS.get(name) or rules.legacy_env_vars:
         secret = read_secret(env_var)
         if not secret or env_var in known_envs or secret in seen:
             continue
+        if _fingerprint(secret) in dismissed:
+            if env_var != ENV_MIRROR.get(name) or _in_dotenv(env_var) != secret:
+                continue  # a leftover copy of a key removed in Accounts (or a Windows/shell variable)
+            # Accounts rewrote the mirror in .env when the key was removed: finding it in .env
+            # again means it was typed into Hermes's settings again, on purpose.
+            section["dismissed"] = [f for f in section["dismissed"] if f != _fingerprint(secret)]
         base, meta = _hook(rules.adopt_hook)(secret) if rules.adopt_hook else ("main", {})
         label = _free_label(section["keys"], base)
-        if env_var == ENV_MIRROR.get(name):
-            # The mirror var gets overwritten on every switch: give this key its own var.
-            env_var = _env_name(name, label)
-            _write_secret(env_var, secret)
-        section["keys"][label] = {"env": env_var, **meta}
+        from_mirror = env_var == ENV_MIRROR.get(name)
+        own = _own_env(section, name, label)
+        _write_secret(own, secret)
+        section["keys"][label] = {"env": own, "own": True, "from": env_var, **meta}
         seen.add(secret)
-        if not section["active"]:
+        if not section["active"] or (from_mirror and rules.auto_default):
             section["active"] = label
         _save(data)
         adopted.append(get_key(name, label))
     # A pooled key rotates on billing errors: for the paid providers that is the
     # failover their plugins existed to prevent, so their pools are always emptied.
-    if adopted or rules.adopt_always_drops_pool:
+    if adopted or (rules.adopt_always_drops_pool and not withdrawn and not at_start):
         _drop_pool_rows(name)  # rebuilt from the saved keys, in cycle order, on next use
+    elif rules.adopt_always_drops_pool and at_start and not withdrawn:
+        _drop_foreign_rows(name)
     return adopted
 
 
@@ -518,10 +798,13 @@ def add_key(provider: str, label: str, secret: str, meta: dict | None = None) ->
     if meta is None and rules.meta_hook:
         meta = _hook(rules.meta_hook)(secret)
     _write_secret(env_var, secret)
-    section["keys"][clean] = {"env": env_var, **(meta or {})}
+    section["keys"][clean] = {"env": env_var, "own": True, **(meta or {})}
+    if section.get("dismissed"):
+        section["dismissed"] = [f for f in section["dismissed"] if f != _fingerprint(secret)]
     if not section["active"]:
         section["active"] = clean
     _save(data)
+    _unsuppress(name, env_var)
     _sync_mirror(name)
     _drop_pool_rows(name)
     return get_key(name, clean)
@@ -529,6 +812,7 @@ def add_key(provider: str, label: str, secret: str, meta: dict | None = None) ->
 
 def use_key(provider: str, label: str) -> Key:
     name = section_for(provider)
+    adopt_existing_keys(name)  # a key typed into Hermes's settings is saved before the mirror is rewritten
     key = get_key(name, label)
     if not key.secret:
         if POLICIES.get(name, _DEFAULT_POLICY).display:
@@ -537,6 +821,7 @@ def use_key(provider: str, label: str) -> Key:
     data = _mutable()
     _section(data, name)["active"] = key.label
     _save(data)
+    _unsuppress(name, key.env_var)
     _sync_mirror(name)
     _drop_pool_rows(name)  # restart the cycle from the key just chosen
     return get_key(name, key.label)
@@ -544,6 +829,7 @@ def use_key(provider: str, label: str) -> Key:
 
 def rename_key(provider: str, old: str, new: str) -> Key:
     name = section_for(provider)
+    adopt_existing_keys(name)
     key = get_key(name, old)
     clean = normalize_label(new)
     data = _mutable()
@@ -565,20 +851,42 @@ def remove_key(provider: str, label: str) -> Key:
 
     Env vars Hermes itself reads (``NVIDIA_API_KEY``, ``NANOGPT_API_KEY``,
     ``OPENCODE_ZEN_API_KEY``...) are never deleted: other code reads them. A
-    mirror var follows the active key and is cleared when the last key goes.
+    mirror var follows the active key and is cleared when no key is left to start with.
+
+    The removed secret's fingerprint is kept, so a copy still in a Hermes var is
+    not taken in again. When the active key goes, the next one follows the
+    provider's policy (_fallback_label): NanoGPT never moves onto a key that can
+    spend the balance, and OpenCode with several accounts left waits for a pick.
     """
     name = section_for(provider)
+    adopt_existing_keys(name)  # save a key typed into Hermes's settings before the mirror changes
     key = get_key(name, label)
+    secret = key.secret
     data = _mutable()
     section = _section(data, name)
-    section["keys"].pop(key.label, None)
-    if section["active"] == key.label:
-        section["active"] = next(iter(sorted(section["keys"])), "")
+    row = section["keys"].pop(key.label, None) or {}
+    if secret:
+        tags = [f for f in (section.get("dismissed") or []) if f != _fingerprint(secret)]
+        section["dismissed"] = (tags + [_fingerprint(secret)])[-_MAX_DISMISSED:]
+    was_active = section["active"] == key.label
+    if was_active:
+        section["active"] = ""
     _save(data)
-    if POLICIES.get(name, _DEFAULT_POLICY).env_owned_by_prefix:
-        owned = key.env_var.startswith(f"{_slug(name)}_API_KEY_")
-    else:
-        owned = key.env_var == _env_name(name, key.label)
+    if was_active:
+        successor = _fallback_label(name)
+        if successor:
+            data = _mutable()
+            _section(data, name)["active"] = successor
+            _save(data)
+    # A var this plugin wrote ("own", kept through renames), or one named after the
+    # label; the account plugins owned every <SECTION>_API_KEY_* var. A var made by
+    # hand for the old provider-keys store is left alone, and Hermes's own never go.
+    owned = (bool(row.get("own")) or key.env_var == _env_name(name, key.label)
+             or (POLICIES.get(name, _DEFAULT_POLICY).env_owned_by_prefix
+                 and key.env_var.startswith(f"{_slug(name)}_API_KEY_")))
+    owned = owned and key.env_var not in _hermes_vars(name)
+    if owned and any(isinstance(row, dict) and row.get("env") == key.env_var for row in section["keys"].values()):
+        owned = False  # another saved key still uses it
     if owned:
         _delete_secret(key.env_var)
     _sync_mirror(name)

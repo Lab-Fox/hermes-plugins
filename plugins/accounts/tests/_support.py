@@ -36,6 +36,12 @@ class StoreCase(unittest.TestCase):
         self.patch(keystore, "_write_secret", self.env.__setitem__)
         self.patch(keystore, "_delete_secret", lambda name: self.env.pop(name, None))
         self.patch(keystore, "_drop_pool_rows", lambda provider: self.dropped.append(provider) or 0)
+        # Hermes's suppression list (what a delete in its provider settings records): in memory.
+        self.suppressed: set[tuple[str, str]] = set()
+        self.patch(keystore, "_is_suppressed", lambda name, env: (name, env) in self.suppressed)
+        self.patch(keystore, "_in_dotenv", lambda name: self.env.get(name, ""))
+        self.foreign_dropped: list[str] = []
+        self.patch(keystore, "_drop_foreign_rows", lambda provider: self.foreign_dropped.append(provider) or 0)
         keystore._cache.clear()
         keystore._migration_checked.clear()
         # The real refresh asks Hermes to re-fetch model lists over the network.

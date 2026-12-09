@@ -48,6 +48,15 @@ def register(ctx) -> None:
                     "Hermes uses. `hermes opencode free` lists Zen's free models, which need no account.")
 
     try:
+        # Model settings (max output, temperature, top_p, ...) on every main-chat request, any
+        # provider. NanoGPT's output budget and provider choice are set by its profile instead.
+        register_middleware = getattr(ctx, "register_middleware", None)
+        if register_middleware is not None:
+            register_middleware("llm_request", keys_commands._module("accounts_models").request_middleware)
+    except Exception as exc:  # noqa: BLE001 -- the key commands must still load
+        logger.warning("accounts: model settings are not applied to requests (%s)", exc)
+
+    try:
         # Imported here, not at the top: it needs Hermes's image_gen modules,
         # and a Hermes without them must still get the key commands.
         from . import nanogpt_image

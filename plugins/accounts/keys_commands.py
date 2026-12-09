@@ -77,6 +77,8 @@ def render_list() -> str:
         lines.append(f"  {name}" + ("" if store.auto_cycle(name) else "   [auto-cycle off]"))
         lines += [f"    {'*' if k.active else ' '} {k.label:<14} {k.masked}" + ("  (skipped by auto-cycle)" if k.skip else "")
                   for k in store.list_keys(name)]
+        if store.usable_active(name) is None:
+            lines.append(f"    No key chosen: pick one with /keys use {name} <label>")
     lines.append(f"Model lists show: {'free and paid models' if store.show_paid() else 'free models only'}"
                  "  (change with: /keys models all|free)")
     return "\n".join(lines)

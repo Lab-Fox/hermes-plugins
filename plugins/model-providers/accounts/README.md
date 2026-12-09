@@ -8,10 +8,17 @@ their slash forms), the Desktop key menu and the NanoGPT image backend live in
 `plugins/accounts`. See `plugins/accounts/README.md` for the commands, the
 store, the migration and the switching defaults.
 
+Every provider profile here puts at least the active key in Hermes's
+credential pool (`seed_pool_credentials`). That pool row is what lists the
+provider in Hermes's model pickers when its key was saved only through
+Accounts. NanoGPT and OpenCode pool just that one key unless auto-switching is
+on for them, so Hermes has nothing to rotate to. Gemini is wrapped from
+Hermes's `google` provider folder.
+
 | File | What it is |
 | --- | --- |
 | `__init__.py` | Registers the free-tier providers, NanoGPT, account-aware `opencode-zen` / `opencode-go`, and `opencode-free` |
-| `accounts_keystore.py` | The one key store, `<hermes home>/plugin-data/accounts/keys.json` (no key material), and the one-time migration |
+| `accounts_keystore.py` | The one key store, `<hermes home>/plugin-data/accounts/keys.json` (no key material), the start-up repair (`sync_all`) and the one-time migration |
 | `accounts_catalog.py` | Which free-tier providers get switchable keys, their free-model rules, and the two paid ones |
 | `accounts_limits.py` | Tells a spent key apart from a momentary throttle, so a spent free key is left at once |
 | `accounts_nanogpt.py` | NanoGPT billing kinds, base URL choice, usage and balance checks |
@@ -145,6 +152,21 @@ hermes model
 The plugin does not install or run the OpenCode CLI, Node.js, npm, or `npx`.
 Model discovery and inference use Python's standard-library HTTPS client, so the
 same code path works on Linux, macOS, and Windows.
+
+## NanoGPT limits and model settings
+
+`accounts_models.py` holds the model settings store and NanoGPT's catalog. The NanoGPT profile uses it for
+`get_model_context_length` (the model's real window, e.g. 1,000,000 for MiniMax M4 and 1,048,576 for
+DeepSeek V4.1 Flash), `get_max_tokens` / `implicit_max_output_tokens` (a per-model output budget instead of
+one number for every model: NanoGPT skips providers whose output ceiling is below the requested
+`max_tokens`, and some models accept far less than 65,536), `supported_reasoning_efforts`,
+`build_api_kwargs_extras` (Hermes's effort as `reasoning_effort`) and `build_extra_body` (the chosen
+provider as `provider: {order: [...]}` or `{only: [...], allow_fallbacks: false}`). Sampling settings and a
+custom max output for other providers are applied by an `llm_request` middleware registered by the
+general half. `models_dev_id` is `nano-gpt`.
+
+Google's Gemini now ships as its own plugin (`plugins/google`), loaded after this one; its `gemini`
+profile is wrapped for key switching when it registers.
 
 ## Model discovery
 

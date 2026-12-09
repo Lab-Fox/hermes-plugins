@@ -43,7 +43,10 @@ class KeysCase(StoreCase):
         self.env["OPENROUTER_API_KEY"] = "or-existing"
         store.add_key("openrouter", "second", "or-second")
         labels = {k.label: k.env_var for k in store.list_keys("openrouter")}
-        self.assertEqual(labels, {"main": "OPENROUTER_API_KEY", "second": "OPENROUTER_API_KEY_SECOND"})
+        # The adopted key gets its own copy: deleting it in Hermes's settings cannot empty it.
+        self.assertEqual(labels, {"main": "OPENROUTER_API_KEY_MAIN", "second": "OPENROUTER_API_KEY_SECOND"})
+        self.assertEqual(self.env["OPENROUTER_API_KEY_MAIN"], "or-existing")
+        self.assertEqual(self.env["OPENROUTER_API_KEY"], "or-existing")  # Hermes's var keeps its value
         self.assertEqual(store.active_key("openrouter").label, "main")  # existing key stays in charge
         self.assertEqual(set(self.dropped), {"openrouter"})
 

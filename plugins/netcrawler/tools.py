@@ -21,7 +21,8 @@ from .core import pack as pack_mod
 from .core.config import Settings
 from .core.extract import extract_document
 from .core.fetch import Ladder
-from .core.httpfetch import FetchResult
+from .core.httpfetch import FetchResult, HttpClient
+from .core import probe as probe_mod
 from .core.filters import compact, prune_to_markdown
 from .core.search import Federation, Hit, hits_from_web_search
 from .core.selectors import extract_records, records_to_csv
@@ -774,6 +775,81 @@ def net_replay(args: dict, **kwargs: Any) -> str:
         return _err("internal", f"{type(exc).__name__}: {exc}")
 
 
+# -------------------------------------------------------------------- net_probe
+def _header_pairs(values: Any) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in values or []:
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            out[str(item[0])] = str(item[1])
+        elif isinstance(item, str) and ":" in item:
+            name, _, value = item.partition(":")
+            if name.strip():
+                out[name.strip()] = value.strip()
+    return out
+
+
+def net_probe(args: dict, **kwargs: Any) -> str:
+    try:
+        mode = str(args.get("mode") or "matrix").lower()
+        settings = _settings()
+        client = HttpClient(settings)
+        headers = _header_pairs(args.get("headers"))
+        referer = str(args.get("referer") or "")
+
+        if mode == "matrix":
+            urls = probe_mod.build_variants(
+                str(args.get("url") or ""),
+                paths=args.get("paths") or [],
+                template=args.get("template") or "",
+                values=args.get("values") or [],
+            )
+            if not urls:
+                return _err("bad_args", "matrix needs url+paths, or template+values")
+            if len(urls) > 200:
+                urls = urls[:200]
+            range_bytes = _int_arg(args.get("range_bytes"), 1024, 0, 65536)
+            follow = args.get("follow")
+            follow = True if follow is None else bool(follow)
+            rows = probe_mod.probe_matrix(
+                client, urls, headers=headers, referer=referer,
+                range_bytes=range_bytes, follow=follow,
+            )
+            counts: dict[str, int] = {}
+            for row in rows:
+                key = str(row.get("status", 0))
+                counts[key] = counts.get(key, 0) + 1
+            return _ok(mode="matrix", count=len(rows), status_counts=counts, rows=rows)
+
+        if mode == "endpoints":
+            url = normalize(str(args.get("url") or ""))
+            if not url:
+                return _err("bad_url", "endpoints needs a page url")
+            payload = probe_mod.harvest(
+                client, url,
+                max_scripts=_int_arg(args.get("max_scripts"), 25, 1, 60),
+                referer=referer, headers=headers,
+            )
+            payload["ok"] = True
+            payload["mode"] = "endpoints"
+            return _json(payload)
+
+        if mode == "jwt":
+            token = str(args.get("token") or "").strip()
+            if not token:
+                return _err("bad_args", "jwt needs a token")
+            decoded = probe_mod.decode_jwt(token)
+            decoded["mode"] = "jwt"
+            words = args.get("wordlist") or []
+            if words and decoded.get("ok"):
+                decoded["crack"] = probe_mod.crack_hs256(token, words)
+            return _json(decoded)
+
+        return _err("bad_mode", f"unknown mode {mode!r}; use matrix, endpoints or jwt")
+    except Exception as exc:
+        logger.exception("net_probe failed")
+        return _err("internal", f"{type(exc).__name__}: {exc}")
+
+
 TOOLS = [
     (schemas.NET_SEARCH["name"], schemas.NET_SEARCH, net_search),
     (schemas.NET_FETCH["name"], schemas.NET_FETCH, net_fetch),
@@ -785,4 +861,5 @@ TOOLS = [
     (schemas.NET_BROWSE["name"], schemas.NET_BROWSE, net_browse),
     (schemas.NET_SESSION["name"], schemas.NET_SESSION, net_session),
     (schemas.NET_REPLAY["name"], schemas.NET_REPLAY, net_replay),
+    (schemas.NET_PROBE["name"], schemas.NET_PROBE, net_probe),
 ]

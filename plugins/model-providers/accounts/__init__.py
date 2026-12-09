@@ -51,6 +51,7 @@ if str(_PLUGIN_DIR) not in sys.path:
 import accounts_catalog as catalog  # noqa: E402
 import accounts_keystore as keys  # noqa: E402
 import accounts_limits as limits  # noqa: E402
+import accounts_models as models_cfg  # noqa: E402
 import accounts_nanogpt as nanogpt_accounts  # noqa: E402
 import accounts_opencode as opencode_accounts  # noqa: E402
 import providers  # noqa: E402
@@ -181,13 +182,17 @@ def _key_env_vars(profile: Any) -> tuple[str, ...]:
     return tuple(v for v in (getattr(profile, "env_vars", ()) or ()) if not v.endswith("_BASE_URL"))
 
 
+# Built-in providers whose folder is not named after the provider id.
+_BUNDLED_DIRS = {"gemini": "google"}
+
+
 def _builtin_module(name: str) -> Any | None:
     """The plugin module Hermes ships for provider dir *name*, loaded from the Hermes tree.
 
     Its own ``register_provider`` calls run too; the caller registers the
     replacement right after, and the last registration wins.
     """
-    init = _BUNDLED_DIR / name / "__init__.py"
+    init = _BUNDLED_DIR / _BUNDLED_DIRS.get(name, name) / "__init__.py"
     if not init.exists():
         return None
     spec = importlib.util.spec_from_file_location(
@@ -208,17 +213,63 @@ def _builtin_profile(name: str) -> Any | None:
     return None
 
 
+# Providers Hermes now installs as plugins of their own (Gemini: ``plugins/google``). Hermes
+# loads those after this one, so their registration is wrapped as it happens; until then the
+# key store reads the env vars that plugin declares.
+_LATE_WRAP = {"gemini": ("GOOGLE_API_KEY", "GEMINI_API_KEY")}
+_late_pending: set[str] = set()
+
+
+def _late_register(profile: Any) -> Any:
+    name = getattr(profile, "name", "")
+    if name in _late_pending and getattr(profile, "auth_type", "") == "api_key" and not isinstance(profile, _SwitchableKeys):
+        try:
+            found = _key_env_vars(profile)
+            if found:
+                keys.LEGACY_ENV_VARS[name] = found
+                keys.ENV_MIRROR[name] = found[0]
+            profile = _switchable(profile)
+        except Exception as exc:  # noqa: BLE001 -- the plugin's own profile still registers
+            logger.warning("accounts: %s keeps its own behaviour (%s)", name, exc)
+    return _late_register.original(profile)
+
+
+def _wrap_when_registered(name: str) -> bool:
+    if name not in _LATE_WRAP:
+        return False
+    keys.LEGACY_ENV_VARS.setdefault(name, _LATE_WRAP[name])
+    keys.ENV_MIRROR.setdefault(name, _LATE_WRAP[name][0])
+    _late_pending.add(name)
+    current = providers.register_provider
+    if getattr(current, "_accounts_late", False):
+        return True
+    _late_register.original = getattr(current, "original", current)
+    _late_register._accounts_late = True
+    providers.register_provider = _late_register
+    return True
+
+
+def _wrap_builtin(name: str) -> bool:
+    """Make the key lookup of the built-in provider *name* switchable. False if it cannot be."""
+    profile = _builtin_profile(name)
+    if profile is None:
+        # Moved out of Hermes into its own plugin: wrap it when that plugin registers it.
+        return _wrap_when_registered(name)
+    if profile.auth_type != "api_key":
+        return False
+    keys.LEGACY_ENV_VARS[name] = _key_env_vars(profile)
+    if keys.LEGACY_ENV_VARS[name]:
+        keys.ENV_MIRROR[name] = keys.LEGACY_ENV_VARS[name][0]
+    register_provider(_switchable(profile))
+    return True
+
+
 def _register_wrapped() -> None:
     for name in catalog.WRAPPED:
         try:
-            profile = _builtin_profile(name)
-            if profile is None or profile.auth_type != "api_key":
-                logger.debug("accounts: built-in %s not wrappable; left as shipped", name)
-                continue
-            keys.LEGACY_ENV_VARS[name] = _key_env_vars(profile)
-            if keys.LEGACY_ENV_VARS[name]:
-                keys.ENV_MIRROR[name] = keys.LEGACY_ENV_VARS[name][0]
-            register_provider(_switchable(profile))
+            if not _wrap_builtin(name):
+                # Saved keys for it would never be used: say so instead of failing quietly.
+                logger.warning("accounts: built-in %s could not be wrapped; its saved keys are not used", name)
         except Exception as exc:  # noqa: BLE001 -- never take a built-in provider down with us
             logger.warning("accounts: %s keeps its built-in behaviour (%s)", name, exc)
 
@@ -226,7 +277,14 @@ def _register_wrapped() -> None:
 def _register_added() -> None:
     for entry in catalog.ADDED:
         if (_BUNDLED_DIR / entry.name).is_dir():
-            continue  # Hermes ships its own now: do not shadow it
+            # Hermes ships its own now: switch keys on its profile rather than shadowing it,
+            # so keys saved for it keep working.
+            try:
+                if _wrap_builtin(entry.name):
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("accounts: built-in %s could not be wrapped (%s)", entry.name, exc)
+            continue
         env_var = catalog.env_var_for(entry.name)
         keys.LEGACY_ENV_VARS[entry.name] = (env_var,)
         keys.ENV_MIRROR[entry.name] = env_var
@@ -291,22 +349,89 @@ def _reset_at(window: Any) -> datetime | None:
 
 class NanoGPTProfile(ProviderProfile):
     def resolve_api_key_secret(self) -> tuple[str, str] | None:
-        account = nanogpt_accounts.active_account()
-        if account is None or not account.key:
-            return None  # no saved accounts: plain NANOGPT_API_KEY resolution
+        # usable_active: a key deleted in Hermes's settings since Accounts took it in is not used.
+        account = keys.usable_active(nanogpt_accounts.PROVIDER)
+        if account is None:
+            # Saved accounts but none chosen: stop here. Hermes's own NANOGPT_API_KEY may hold
+            # a key the user removed, or one the no-spend rule refused to pick.
+            return keys.NO_ACTIVE_KEY if nanogpt_accounts.list_accounts() else None
         return account.key, account.env_var
 
     def seed_pool_credentials(self, *, suppressed_sources, explicitly_configured) -> list[dict]:
-        if not nanogpt_accounts.auto_cycle():
-            # An empty pool is the point: pooled keys rotate on billing errors.
-            return []
-        # The user turned auto-switching on for NanoGPT: the pool holds the
-        # active key and subscription-only keys only (see POLICIES), so a
-        # rotation can never land on a key that spends the balance.
+        # Hermes's model pickers list a provider only when its own env var holds a
+        # key or its pool has a row; they never ask resolve_api_key_secret. So the
+        # pool always gets the active key, or NanoGPT would be missing from every
+        # picker with keys saved only in Accounts. With auto-switching off,
+        # cycle_order is just the active key: one row, nothing to rotate to. With
+        # it on, the pool holds the active key and subscription-only keys only
+        # (see POLICIES), so a rotation can never land on a key that spends the
+        # balance.
         return _pool_rows(nanogpt_accounts.PROVIDER, suppressed_sources)
+
+    # ── Per-model limits and settings, from NanoGPT's own catalog (accounts_models) ──
+
+    def get_model_context_length(self, model: str) -> int | None:
+        # NanoGPT's window for the model. Hermes's family table only guesses from the
+        # name: 1M for minimax-m3 (NanoGPT caps it at 512K), 128K for DeepSeek V4.1
+        # Flash (1M here), 256K for community fine-tunes. A custom window from Model
+        # settings is a model_overrides entry, which Hermes reads before this.
+        row = models_cfg.nanogpt_model(model)
+        return row.get("context") if row else None
+
+    def get_max_tokens(self, model: str | None) -> int | None:
+        # Every request carries an output budget (some routes refuse one without it):
+        # Model settings' custom value, else the model's own ceiling, capped (see
+        # accounts_models.AUTO_OUTPUT_CAP for why it is never the full ceiling).
+        return models_cfg.max_output(self.name, model or "")
+
+    def implicit_max_output_tokens(self, *, model: str | None = None, base_url: str = "") -> int | None:
+        # What compaction keeps free for the answer: the budget the request will carry.
+        return models_cfg.max_output(self.name, model) if model else None
+
+    def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
+        row = models_cfg.nanogpt_model(model or "")
+        return tuple(row.get("reasoning_efforts") or ()) or None if row else None
+
+    def build_api_kwargs_extras(self, *, reasoning_config: dict | None = None, model: str | None = None,
+                                **context: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        # Hermes's reasoning effort (/reasoning, agent.reasoning_effort) as NanoGPT's top-level
+        # ``reasoning_effort``, clamped to the levels NanoGPT lists for the model (never up: a
+        # clamp moves to the nearest weaker level). Without this hook nothing was sent and every
+        # model ran at its own default. Unset stays unset; "off" goes only to models that accept
+        # "none" (always-thinking ones refuse it).
+        extra, top = super().build_api_kwargs_extras(reasoning_config=reasoning_config, model=model, **context)
+        extra, top = dict(extra or {}), dict(top or {})
+        if not isinstance(reasoning_config, dict):
+            return extra, top
+        from agent.reasoning_effort import OPENAI_COMPAT_WIRE_EFFORTS, clamp_effort, requested_effort
+
+        row = models_cfg.nanogpt_model(model or "")
+        levels = tuple(row.get("reasoning_efforts") or ()) if row else ()
+        if row is not None and not levels and not row.get("reasoning"):
+            return extra, top  # NanoGPT lists no reasoning for this model
+        asked = str(reasoning_config.get("effort") or "").strip().lower()
+        if reasoning_config.get("enabled") is False or asked in {"none", "false", "disabled", "off"}:
+            if "none" in levels:
+                top["reasoning_effort"] = "none"
+            return extra, top
+        effort = requested_effort(reasoning_config)
+        clamped = clamp_effort(effort, [lvl for lvl in levels if lvl != "none"] or OPENAI_COMPAT_WIRE_EFFORTS) if effort else None
+        if clamped in OPENAI_COMPAT_WIRE_EFFORTS and clamped != "none":
+            top["reasoning_effort"] = clamped
+        return extra, top
+
+    def build_extra_body(self, *, session_id: str | None = None, **context: Any) -> dict[str, Any]:
+        body = dict(super().build_extra_body(session_id=session_id, **context) or {})
+        # Model settings → NanoGPT provider. Auto sends nothing and NanoGPT chooses (and a
+        # subscription keeps covering the request); a chosen provider is pay-as-you-go.
+        routing = models_cfg.nanogpt_routing(str(context.get("model") or ""))
+        if routing:
+            body["provider"] = routing
+        return body
 
     def fetch_models(self, *, api_key: str | None = None, base_url: str | None = None,
                      timeout: float = 8.0) -> list[str] | None:
+        models_cfg.catalog()  # a model-list refresh is also when a stale catalog is renewed (in the background)
         accounts = nanogpt_accounts
         key = api_key or (self.resolve_api_key_secret() or ("", ""))[0]
         account = accounts.account_for_key(key)
@@ -369,6 +494,13 @@ def _register_nanogpt() -> None:
         models_url=f"{nanogpt_accounts.BASE_URL}/models",
         auth_type="api_key",
         auth_handler=_nanogpt_auth_handler,
+        # The output budget is per model now (get_max_tokens): a flat 65536 would make
+        # NanoGPT skip every provider of a model whose ceiling is lower, and it never
+        # lowers a budget to fit. The fallback for a model the catalog lacks:
+        default_max_tokens=models_cfg.UNKNOWN_MODEL_OUTPUT,
+        # models.dev files NanoGPT under "nano-gpt": capabilities (tools, vision,
+        # reasoning) and limits for the Desktop's model details come from there.
+        models_dev_id="nano-gpt",
         # OpenAI-compatible passthrough: multimodal models accept image parts,
         # including inside tool-result messages.
         supports_vision=True,
@@ -432,15 +564,15 @@ class _AccountSwitching:
     """Mixed in ahead of a built-in OpenCode profile class."""
 
     def resolve_api_key_secret(self) -> tuple[str, str] | None:
-        account = opencode_accounts.active_account()
-        if account is None or not account.key:
-            return None  # no saved accounts: the built-in env var resolution
+        account = keys.usable_active(opencode_accounts.SECTION)
+        if account is None:
+            # No saved accounts: the built-in env var resolution. Saved but none chosen: stop.
+            return keys.NO_ACTIVE_KEY if opencode_accounts.list_accounts() else None
         return account.key, account.env_var
 
     def seed_pool_credentials(self, *, suppressed_sources, explicitly_configured) -> list[dict]:
-        if not opencode_accounts.auto_cycle():
-            # Empty on purpose: pooled keys would rotate between accounts by themselves.
-            return []
+        # Always the active account (it is what makes Zen and Go show in the model
+        # pickers); with auto-switching off that is the only row, so nothing rotates.
         return _pool_rows(opencode_accounts.SECTION, suppressed_sources)
 
 
@@ -546,7 +678,8 @@ for _block in (_register_wrapped, _register_added, _register_nanogpt, _register_
         logger.warning("accounts: %s failed (%s)", _block.__name__, _exc)
 
 try:
-    # Hermes lists a provider in its model pickers only when its own env var holds a key.
+    # Repairs saved rows, takes in keys typed into Hermes's own provider settings, and
+    # keeps each free-tier provider's own env var holding its active key.
     keys.sync_all()
 except Exception as exc:  # noqa: BLE001 -- a locked .env must not stop the providers loading
     logger.warning("accounts: could not refresh provider env vars (%s)", exc)

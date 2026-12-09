@@ -5,7 +5,7 @@ Built and used on Windows 11 with Hermes Desktop.
 
 | Plugin | What it does | How you use it |
 |---|---|---|
-| **Accounts** | Several API keys per model provider, switched by hand or automatically when one hits its limit. Adds free-tier providers to the model picker, NanoGPT (subscription / Pay As You Go keys), OpenCode accounts, and NanoGPT image generation | Gear icon on the plugin's card (**Settings → Plugins → Accounts**): add keys, pick the one in use, auto-switch on/off. During a chat: the key menu at the bottom right of the status bar |
+| **Accounts** | Several API keys per model provider, switched by hand or automatically when one hits its limit. Adds free-tier providers to the model picker, NanoGPT (subscription / Pay As You Go keys), OpenCode accounts, and NanoGPT image generation. **Model settings**: context window and max output (Auto or your own number), the NanoGPT provider for a model, and temperature / top P / top K... (Default until set) | Gear icon on the plugin's card (**Settings → Plugins → Accounts**): add keys, pick the one in use, auto-switch on/off; **Model settings** underneath it. During a chat: the key menu at the bottom right of the status bar |
 | **Desktop Extras** | **Session Context**: a context meter like Hermes's own whose popover also shows the whole chat's tokens, cache, cost, speed and models, plus a tab with the system prompt and every message. **Word Suggest**: word completion and spelling fixes in the message box | Click the meter at the bottom right. Type in the message box: Tab takes a word; Up, Left/Right and Enter pick another. Gear icon for the switches |
 | **NetCrawler** | Keyless web search, page reading that steps up to a real browser when needed, site crawling, structured extraction and a local searchable corpus | Nothing to do: the agent uses its `net_*` tools when it needs the web. Gear icon for crawl limits, robots.txt and a proxy |
 | **Resourceful** | Gets the agent to use what it already has: names the installed skills and tools that fit each message, and suggests a web search when it keeps failing the same way | Nothing to do |
@@ -15,6 +15,9 @@ Version 2.0.0 merged the earlier plugins: **Accounts** replaces Provider Keys, F
 Accounts, OpenCode Accounts and NanoGPT Image; **Desktop Extras** replaces Session Context and Word
 Suggest. The old ones are kept, unmaintained, in [`archive/v1`](archive/v1); do not install them next
 to the new ones. Accounts takes over their saved keys automatically.
+
+Version 2.1.0 adds Accounts' Model settings page, NanoGPT's real context windows, output limits and
+reasoning levels, NanoGPT provider choice, and fixes key switching for Gemini on current Hermes.
 
 ---
 

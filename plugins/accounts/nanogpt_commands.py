@@ -42,6 +42,8 @@ def render_list() -> str:
         return "No NanoGPT keys saved yet. In a terminal, run: hermes nanogpt add <label>"
     lines = ["NanoGPT accounts (* = active):"]
     lines += [f"  {'*' if r.active else ' '} {r.label:<12} {_describe(r.kind):<28} {r.masked}" for r in rows]
+    if store.usable_account() is None:
+        lines.append("No account chosen: NanoGPT requests stop until you pick one with: hermes nanogpt use <label>")
     if adopted:
         lines.append("Imported from .env: " + ", ".join(a.label for a in adopted)
                      + ". Rename with: hermes nanogpt rename <old> <new>")

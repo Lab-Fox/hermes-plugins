@@ -46,6 +46,11 @@ def active_account() -> Account | None:
     return ks.active_key(SECTION)
 
 
+def usable_account() -> Account | None:
+    """The account requests go out on (None when none is chosen or it was deleted in Hermes)."""
+    return ks.usable_active(SECTION)
+
+
 def add_account(label: str, key: str) -> Account:
     """Store *key* in ``.env`` under a label. The first account becomes active."""
     return ks.add_key(SECTION, label, key)
@@ -66,11 +71,11 @@ def remove_account(label: str) -> Account:
 
 
 def adopt_existing_keys() -> list[Account]:
-    """One-time takeover of OpenCode keys Hermes already knows.
+    """Take in OpenCode keys Hermes already holds (OPENCODE_ZEN_API_KEY, OPENCODE_GO_API_KEY).
 
-    Each built-in env var that holds a key becomes an account pointing at that
-    var (nothing is copied), then both providers' credential-pool rows are
-    removed so the pool cannot rotate between accounts on its own.
+    Each new one becomes an account with its own copy of the secret, then both
+    providers' pools are rebuilt from the active account (one row while
+    auto-switching is off, so nothing rotates between accounts by itself).
     """
     return ks.adopt_existing_keys(SECTION)
 

@@ -4,7 +4,7 @@ Every API key Hermes can switch between, in one plugin: save several keys per
 provider under labels, choose which one Hermes starts with, and see or switch
 them from the terminal, from chat, or from the Hermes Desktop status bar.
 
-Version 2.0.0 replaces seven plugins: `provider-keys`, `free-providers`,
+Version 2.0 replaces seven plugins: `provider-keys`, `free-providers`,
 `nanogpt-accounts`, `nanogpt` (provider), `opencode-accounts` (both halves) and
 `nanogpt-image`. Provider ids, display names, env var names and model ids are
 the same as before, so `model.provider` and delegation routes in `config.yaml`
@@ -86,6 +86,34 @@ shows keys Hermes is resting after a limit, and has the auto-switch toggle per
 provider. NanoGPT keys show their billing kind. The Desktop half ships
 disabled; turn it on under Capabilities > Plugins.
 
+### Model settings (2.1)
+
+**Settings → Plugins → Accounts → Model settings** sets, per model or for all models:
+
+- **Context window**: Auto (recommended) or a number of tokens. A custom value is saved in Hermes's own
+  `model_overrides`, so compaction and the context meter use it too.
+- **Max output**: Auto (recommended) or a number. On NanoGPT, Auto is the model's own output limit,
+  capped at a quarter of its context and at 65,536 tokens; a custom number is lowered to the model's limit.
+  On other providers Auto leaves Hermes's own budget alone.
+- **NanoGPT provider** (NanoGPT models only): Auto (the default; nothing is sent and NanoGPT chooses)
+  or one provider from NanoGPT's list for that model, with its price, limits, speed and uptime. A chosen
+  provider is preferred and NanoGPT falls back to others unless "Only …" is on. **A chosen provider is
+  always billed pay-as-you-go, even for models a subscription covers**, so a subscription-only key fails
+  with it; the page says so.
+- **Advanced**: temperature, top P, top K, min P, presence, frequency and repetition penalties, and
+  seed. Each is Default (nothing sent) until set. Values for all models skip models that refuse a
+  temperature; values set for one model are always sent.
+
+The page opens on the current chat's model. Desktop Extras' context popover has a "Context and output
+settings…" shortcut to it. Settings apply to the next message, on every provider; they are stored in
+`plugin-data/accounts/model_settings.json`.
+
+NanoGPT models also get their real context window, output limit and reasoning levels from NanoGPT's
+public model list (`/api/v1/models?detailed=true`, fetched without a key, refreshed every 12 hours and
+saved in `plugin-data/accounts/nanogpt_models.json`). Hermes's reasoning effort is sent to NanoGPT as
+`reasoning_effort`, lowered to the nearest level the model lists. The provider list is fetched only when
+"Choose a provider…" is clicked.
+
 ## Switching: automatic per provider
 
 | Provider | Auto-switch on a limit by default | Why |
@@ -97,9 +125,10 @@ disabled; turn it on under Capabilities > Plugins.
 * `/keys auto all on` never turns the paid providers on; it says they stayed
   manual. Only naming one does: `/keys auto nanogpt on`, or the toggle in the
   Desktop menu.
-* While NanoGPT is manual, Hermes's credential pool for it stays empty, so it
-  cannot rotate keys: a subscription key that runs out of quota fails loudly
-  instead of silently spending a Pay As You Go balance.
+* While NanoGPT is manual, Hermes's credential pool for it holds only the key
+  you picked, so it cannot rotate keys: a subscription key that runs out of
+  quota fails loudly instead of silently spending a Pay As You Go balance.
+  OpenCode works the same way.
 * If you do turn NanoGPT on, Hermes only ever switches **to** keys whose kind
   is `subscription` (subscription-only keys cannot spend a balance). Pay As You
   Go, mixed and undetected keys are used only when you pick them.
@@ -113,16 +142,59 @@ disabled; turn it on under Capabilities > Plugins.
 
 `<hermes home>/plugin-data/accounts/keys.json` records labels, which env var
 each label points at, the active label, the auto and skip flags, and the
-NanoGPT kind. It never holds key material: secrets stay in `<hermes home>/.env`
-under the env var names they always had (`GROQ_API_KEY_A`,
-`NANOGPT_API_KEY_SUB`, `OPENCODE_API_KEY_WORK`, and the built-in
-`NANOGPT_API_KEY`, `OPENCODE_ZEN_API_KEY`, ... when those were adopted).
-Nothing renames or rewrites an existing `.env` entry; removing a key deletes
-only an env var the plugin created for it.
+NanoGPT kind. It never holds key material: secrets stay in `<hermes home>/.env`,
+one env var per saved key (`GROQ_API_KEY_A`, `NANOGPT_API_KEY_SUB`,
+`OPENCODE_API_KEY_WORK`, ...). Removing a key deletes only an env var the
+plugin created for it; Hermes's own vars are never deleted.
 
-For the free-tier providers, Hermes's own env var (`GROQ_API_KEY`,
-`OPENROUTER_API_KEY`, ...) is kept holding the active key, because Hermes
-checks it to list the provider in model pickers.
+A key you typed into Hermes's own provider settings (`NANOGPT_API_KEY`,
+`OPENCODE_ZEN_API_KEY`, `GROQ_API_KEY`, ...) is taken in as a saved key when
+you add a key for that provider here, or at the next start once the provider
+has keys in Accounts: the secret is
+**copied** into a var of its own and Hermes's var keeps its value. Taking a
+key in never contacts the provider; a NanoGPT key taken in this way shows as
+"kind unknown" until you add it again with a kind, and it is never chosen for
+you.
+
+What happens when a key is deleted somewhere:
+
+* **Removed in Accounts:** it is gone from Accounts and is not taken in again,
+  even if the same key is still in a Hermes var. (The store keeps a one-way
+  fingerprint of removed keys for this, never the key.) Adding that key again
+  on purpose brings it back.
+* **Deleted in Hermes's provider settings, free-tier provider:** keys saved in
+  Accounts stay, and Accounts writes the provider's var again at the next start.
+* **Deleted in Hermes's provider settings, NanoGPT or OpenCode:** a key that was
+  only ever taken in from there is let go: requests stop using it at once, and
+  it leaves Accounts at the next start. Keys you added in Accounts stay.
+
+### Model pickers
+
+Keys saved only in Accounts are enough: you do not need to add the key in
+Hermes's provider settings too. Hermes lists a provider in its model pickers
+when its credential pool has a usable key, and Accounts keeps the active key in
+every provider's pool (NanoGPT and OpenCode included). For the free-tier
+providers, Hermes's own env var (`GROQ_API_KEY`, `OPENROUTER_API_KEY`, ...) is
+also kept holding the active key. Adding a provider's first key in the settings
+page loads its model list and refreshes the chat's model picker at once.
+
+When the key a provider starts with is removed, or goes missing from `.env`:
+
+* a free-tier provider moves to its next saved key that has a secret;
+* NanoGPT moves only to a subscription-only key, never to a key that can spend
+  your balance (Pay As You Go, mixed or unknown);
+* OpenCode moves only when one account is left.
+
+Otherwise no key is chosen: the provider leaves the model pickers, and its
+requests stop instead of falling back to a key in Hermes's own provider
+settings (that could be the key you just removed), until you pick a key with
+**Use this key**. The settings page, the key menu and the command lists say
+"no key chosen".
+
+At every start, keys added to the NanoGPT and OpenCode credential pools some
+other way (Hermes's credentials page) are taken out, so Hermes never rotates to
+them. The keys Accounts put there stay, and so does Hermes's note of which one
+is resting after a limit.
 
 ## Migration from the old plugins
 

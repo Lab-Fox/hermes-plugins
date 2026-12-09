@@ -14,6 +14,8 @@ import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'accounts'
+// Hermes Desktop's query key for the model picker's provider list (apps/desktop/src/app/contrib/wiring.tsx).
+const MODEL_OPTIONS = ['model-options']
 let rest = null
 
 const clock = seconds => new Date(seconds * 1000).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
@@ -76,6 +78,7 @@ function KeyMenu() {
     try {
       const next = await rest(path, { method: 'POST', body })
       client.setQueryData(queryKey, old => ({ ...old, providers: next.providers, now: next.now }))
+      client.invalidateQueries({ queryKey: MODEL_OPTIONS })
       host.notify({ kind: 'info', message: next.message })
     } catch (error) {
       host.notifyError(error, 'Could not change the key')
@@ -92,7 +95,7 @@ function KeyMenu() {
           title: 'API key in use for this provider. Click to switch.',
           className: 'inline-flex items-center gap-1 px-1.5 text-[0.6875rem] text-(--ui-text-tertiary) hover:text-(--ui-text-secondary)',
           children: [
-            current ? `${title(current)} · ${current.using || 'all keys limited'}` : 'keys',
+            current ? `${title(current)} · ${current.using || (current.none_chosen ? 'no key chosen' : 'all keys limited')}` : 'keys',
             limited > 0 && jsx('span', { className: 'text-(--ui-accent)', children: ` (${limited} limited)` })
           ]
         })
@@ -127,7 +130,7 @@ function KeyMenu() {
                   jsx('span', { className: 'min-w-0 flex-1 truncate', children: title(p) }),
                   jsx('span', {
                     className: 'shrink-0 pl-4 text-[0.6875rem] text-(--ui-text-tertiary)',
-                    children: `${p.using || 'all limited'} · ${p.keys.length} key${p.keys.length === 1 ? '' : 's'}`
+                    children: `${p.using || (p.none_chosen ? 'no key chosen' : 'all limited')} · ${p.keys.length} key${p.keys.length === 1 ? '' : 's'}`
                   })
                 ]
               }, p.name)
@@ -159,6 +162,8 @@ function useAction() {
       const next = await rest(path, { method: 'POST', body })
       if (next.providers) client.setQueryData(SETTINGS_KEY, old => ({ ...old, ...next }))
       client.invalidateQueries({ queryKey: [ID, 'state'] })
+      // The chat's model picker: a provider whose first key was just added (or last removed) appears or goes.
+      client.invalidateQueries({ queryKey: MODEL_OPTIONS })
       if (!quiet) host.notify({ kind: 'info', message: next.message })
       return next
     } catch (error) {
@@ -340,7 +345,7 @@ function ProviderCard({ provider, action, startOpen }) {
           jsx('span', {
             className: `ml-auto truncate pl-3 ${small}`,
             children: count
-              ? `${count} key${count === 1 ? '' : 's'} · using ${provider.using || 'none (all limited)'}${provider.auto ? ' · auto-switch on' : ''}`
+              ? `${count} key${count === 1 ? '' : 's'} · using ${provider.using || (provider.none_chosen ? 'none: pick a key with Use this key' : 'none (all limited)')}${provider.auto ? ' · auto-switch on' : ''}`
               : 'no key yet'
           })
         ]
@@ -460,6 +465,308 @@ function SettingsPage() {
   })
 }
 
+// ── Settings → Plugins → Accounts → Model settings ──────────────────────────────────────────────
+// Context window and max output (Auto or a number), the NanoGPT provider (Auto or one provider), and an
+// Advanced section of sampling settings that stay "Default" (nothing sent) until set. Talks to the
+// /model-settings routes; a custom context window is saved in Hermes's own model_overrides.
+
+const MODEL_SETTINGS = [ID, 'model-settings']
+const num = n => (typeof n === 'number' ? n.toLocaleString() : '—')
+const per = n => (typeof n === 'number' ? `$${n < 1 ? n.toFixed(3) : n.toFixed(2)}` : '—')
+
+const FIELD_TEXT = {
+  temperature: ['Temperature', 'Higher is more varied, lower more focused. Some models ignore it or fix it at 1.'],
+  top_p: ['Top P', 'Only the likeliest words whose chances add up to this are kept. 1 keeps all.'],
+  top_k: ['Top K', 'Only the K likeliest words are kept. Not every model or API supports it.'],
+  min_p: ['Min P', 'Drops words far less likely than the top choice.'],
+  presence_penalty: ['Presence penalty', 'Above 0 nudges toward new topics.'],
+  frequency_penalty: ['Frequency penalty', 'Above 0 discourages repeating the same words.'],
+  repetition_penalty: ['Repetition penalty', 'Repeat control used by many open models; 1 is off.'],
+  seed: ['Seed', 'The same seed and settings give more repeatable answers, where the model supports it.']
+}
+
+function Choice({ options, value, onChange, disabled }) {
+  return jsx('div', {
+    className: 'flex flex-wrap gap-1',
+    children: options.map(([key, text, hint]) => jsx(Button, {
+      size: 'sm', variant: value === key ? 'default' : 'outline', title: hint, disabled,
+      onClick: () => onChange(key), children: text
+    }, key))
+  })
+}
+
+function Card({ title: heading, children, right }) {
+  return jsxs('div', {
+    className: 'flex flex-col gap-2 rounded-lg border border-(--ui-stroke-tertiary) px-3 py-2.5',
+    children: [
+      jsxs('div', { className: 'flex items-center gap-2', children: [jsx('span', { className: 'text-sm font-medium', children: heading }), right && jsx('span', { className: `ml-auto ${small}`, children: right })] }),
+      children
+    ]
+  })
+}
+
+function TokenSetting({ label, autoText, mode, setMode, value, setValue, note, disabled }) {
+  return jsxs('div', {
+    className: 'flex flex-col gap-1',
+    children: [
+      jsxs('div', {
+        className: 'flex flex-wrap items-center gap-2',
+        children: [
+          jsx('span', { className: 'w-28 text-sm', children: label }),
+          jsx(Choice, { value: mode, onChange: setMode, disabled, options: [['auto', 'Auto', 'Recommended: follows the model'], ['custom', 'Custom', 'Set a number of tokens']] }),
+          mode === 'custom'
+            ? jsx(Input, { type: 'number', min: 256, step: 1024, value, placeholder: 'tokens', className: 'h-8 w-36', disabled, onChange: e => setValue(e.target.value) })
+            : jsx('span', { className: small, children: autoText })
+        ]
+      }),
+      note && jsx('span', { className: `pl-30 ${small}`, children: note })
+    ]
+  })
+}
+
+function ProviderPicker({ data, routing, setRouting, disabled }) {
+  const [list, setList] = useState(null)
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(false)
+  const chosen = routing?.id || ''
+  const load = async refresh => {
+    setLoading(true); setError('')
+    try { setList(await rest(`/nanogpt/providers?model=${encodeURIComponent(data.model)}${refresh ? '&refresh=true' : ''}`)) } catch (e) { setError(e.message || String(e)) } finally { setLoading(false) }
+  }
+  useEffect(() => { setList(null); setError('') }, [data.model])
+  const subOnly = data.nanogpt?.active_key_kind === 'subscription'
+  return jsxs(Card, {
+    title: 'NanoGPT provider',
+    right: chosen ? `pinned: ${chosen}` : 'Auto',
+    children: [
+      jsx(Choice, {
+        value: chosen ? 'pick' : 'auto', disabled,
+        onChange: v => { if (v === 'auto') setRouting(null); else if (!list) load(false) },
+        options: [['auto', 'Auto (recommended)', 'NanoGPT picks the provider; a subscription keeps covering included models'], ['pick', 'Choose a provider…', 'Lists who serves this model, with prices']]
+      }),
+      jsx('span', {
+        className: `text-xs ${chosen || list ? 'text-(--ui-accent)' : 'text-(--ui-text-tertiary)'}`,
+        children: 'Choosing a provider is always billed pay-as-you-go at that provider\'s price (NanoGPT adds a small markup), even for models your subscription covers. Auto sends nothing and lets NanoGPT choose.'
+      }),
+      subOnly && (chosen || list) && jsx('span', { className: 'text-xs text-(--ui-accent)', children: 'Your NanoGPT key in use is subscription-only: it has no balance to pay for a chosen provider, so those requests will fail.' }),
+      loading && jsx('span', { className: small, children: 'Asking NanoGPT who serves this model…' }),
+      error && jsx('span', { className: 'text-xs text-(--ui-accent)', children: error }),
+      list && !list.supported && jsx('span', { className: small, children: 'NanoGPT runs this model on a fixed route: choosing a provider has no effect for it.' }),
+      list && list.supported && jsxs('div', {
+        className: 'flex flex-col gap-1',
+        children: [
+          jsx('span', { className: small, children: `Auto price: ${per(list.default_input_per_m)} in / ${per(list.default_output_per_m)} out per million tokens.` }),
+          ...list.providers.map(p => jsxs('button', {
+            type: 'button', disabled: disabled || !p.available,
+            onClick: () => setRouting({ id: p.id, strict: !!routing?.strict }),
+            className: `flex flex-wrap items-center gap-x-3 rounded border px-2 py-1 text-left text-xs ${chosen === p.id ? 'border-(--ui-accent)' : 'border-(--ui-stroke-tertiary)'} ${p.available ? '' : 'opacity-50'}`,
+            children: [
+              jsx('span', { className: 'w-28 font-medium text-sm', children: p.id }),
+              jsx('span', { children: `${per(p.input_per_m)} / ${per(p.output_per_m)} per M` }),
+              p.context && jsx('span', { children: `context ${num(p.context)}` }),
+              p.max_output && jsx('span', { children: `output ${num(p.max_output)}` }),
+              p.tps && jsx('span', { children: `${Math.round(p.tps)} tok/s` }),
+              typeof p.uptime === 'number' && jsx('span', { children: `${p.uptime.toFixed(1)}% up` }),
+              p.quantization && jsx('span', { children: p.quantization }),
+              !p.available && jsx('span', { children: 'unavailable' })
+            ]
+          }, p.id)),
+          jsx('div', { children: jsx(Button, { size: 'xs', variant: 'ghost', disabled: loading, onClick: () => load(true), children: 'Refresh list' }) })
+        ]
+      }),
+      chosen && jsxs('label', {
+        className: 'flex items-center gap-2 text-sm',
+        children: [
+          jsx(Switch, { checked: !!routing?.strict, disabled, onCheckedChange: on => setRouting({ id: chosen, strict: on }) }),
+          jsx('span', { children: `Only ${chosen}: fail instead of moving to another provider` })
+        ]
+      })
+    ]
+  })
+}
+
+function Advanced({ fields, sampling, setSampling, disabled, scope }) {
+  const [open, setOpen] = useState(Object.keys(sampling).length > 0)
+  const count = Object.values(sampling).filter(v => v !== '' && v != null).length
+  return jsxs('div', {
+    className: 'rounded-lg border border-(--ui-stroke-tertiary) px-3 py-2',
+    children: [
+      jsxs('button', {
+        type: 'button', className: 'flex w-full items-center gap-2 text-left', onClick: () => setOpen(!open),
+        children: [
+          jsx('span', { className: `w-3 ${small}`, children: open ? '▾' : '▸' }),
+          jsx('span', { className: 'text-sm font-medium', children: 'Advanced' }),
+          jsx('span', { className: `ml-auto ${small}`, children: count ? `${count} set` : 'all Default' })
+        ]
+      }),
+      open && jsxs('div', {
+        className: 'flex flex-col gap-2 pt-2 pl-5',
+        children: [
+          jsx('span', { className: small, children: 'Default sends nothing: the model\'s own default applies, which is right most of the time. ' + (scope === 'default' ? 'Values set here are skipped for models known to refuse a temperature.' : 'Values set for this model win over All models.') }),
+          ...fields.map(f => {
+            const [label, hint] = FIELD_TEXT[f.name] || [f.name, '']
+            const value = sampling[f.name] ?? ''
+            return jsxs('div', {
+              className: 'flex flex-wrap items-center gap-2',
+              children: [
+                jsx('span', { className: 'w-36 text-sm', title: hint, children: label }),
+                jsx(Input, {
+                  type: 'number', min: f.low, max: f.high, step: f.whole ? 1 : 0.05, value, placeholder: 'Default',
+                  className: 'h-8 w-28', disabled, onChange: e => setSampling({ ...sampling, [f.name]: e.target.value })
+                }),
+                value !== '' && jsx(Button, { size: 'xs', variant: 'ghost', disabled, onClick: () => setSampling({ ...sampling, [f.name]: '' }), children: 'Default' }),
+                jsx('span', { className: small, children: `${hint} (${f.low}–${f.high})` })
+              ]
+            }, f.name)
+          })
+        ]
+      })
+    ]
+  })
+}
+
+function modelLine(data) {
+  const d = data.detected || {}
+  const bits = []
+  if (d.context) bits.push(`${num(d.context)} context (${d.context_source})`)
+  if (d.model_max_output) bits.push(`up to ${num(d.model_max_output)} output`)
+  if (data.provider === 'nanogpt' && typeof d.subscription === 'boolean') bits.push(d.subscription ? 'included in the subscription' : 'pay-as-you-go only')
+  if (d.reasoning_efforts?.length) bits.push(`reasoning: ${d.reasoning_efforts.join(', ')}`)
+  if (d.pricing?.prompt != null) bits.push(`$${d.pricing.prompt} in / $${d.pricing.completion ?? '?'} out per M`)
+  return bits.join(' · ')
+}
+
+function ModelSettingsPage() {
+  const sid = useValue(host.state.focusedStoredSessionId)
+  const client = useQueryClient()
+  const [pick, setPick] = useState({ provider: '', model: '' })
+  const [scope, setScope] = useState('model')
+  const query = useQuery({
+    queryKey: [...MODEL_SETTINGS, pick.provider, pick.model, sid || ''],
+    queryFn: () => rest(`/model-settings?provider=${encodeURIComponent(pick.provider)}&model=${encodeURIComponent(pick.model)}&session=${encodeURIComponent(sid || '')}`)
+  })
+  const data = query.data
+  const models = useQuery({
+    queryKey: [...MODEL_SETTINGS, 'models', data?.provider || ''],
+    enabled: !!data?.provider,
+    queryFn: () => rest(`/model-settings/models?provider=${encodeURIComponent(data.provider)}`)
+  })
+  const [form, setForm] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [draft, setDraft] = useState({ provider: '', model: '' })
+
+  // Load the form from what is saved whenever the model or scope changes.
+  useEffect(() => {
+    if (!data) return
+    const row = scope === 'model' ? data.saved : data.defaults
+    setForm({
+      ctxMode: data.context_override ? 'custom' : 'auto', ctx: data.context_override ? String(data.context_override) : '',
+      outMode: row.max_output ? 'custom' : 'auto', out: row.max_output ? String(row.max_output) : '',
+      sampling: Object.fromEntries(Object.entries(row.sampling || {}).map(([k, v]) => [k, String(v)])),
+      routing: scope === 'model' ? row.nanogpt_provider || null : null
+    })
+    setDraft({ provider: data.provider, model: data.model })
+  }, [data?.provider, data?.model, data?.now, scope])
+
+  if (query.error) return jsx('p', { className: 'py-4 text-sm', children: `Could not load model settings (${query.error.message || query.error}). Restart Hermes if the plugin was just updated.` })
+  if (!data || !form) return jsx('p', { className: `py-4 ${small}`, children: 'Loading…' })
+
+  const d = data.detected || {}
+  const nano = data.provider === 'nanogpt'
+  const save = async () => {
+    setBusy(true)
+    try {
+      const values = {
+        max_output: form.outMode === 'custom' && form.out ? Number(form.out) : null,
+        sampling: Object.fromEntries(Object.entries(form.sampling).filter(([, v]) => v !== '' && v != null).map(([k, v]) => [k, Number(v)])),
+        nanogpt_provider: scope === 'model' && nano ? form.routing : null
+      }
+      const body = { provider: data.provider, model: data.model, scope, values }
+      if (scope === 'model') Object.assign(body, { set_context: true, context_window: form.ctxMode === 'custom' && form.ctx ? Number(form.ctx) : null })
+      const next = await rest('/model-settings', { method: 'POST', body })
+      client.setQueryData([...MODEL_SETTINGS, pick.provider, pick.model, sid || ''], next)
+      client.invalidateQueries({ queryKey: MODEL_OPTIONS })
+      host.notify({ kind: 'info', message: next.message })
+    } catch (error) {
+      host.notifyError(error, 'Model settings were not saved')
+    } finally {
+      setBusy(false)
+    }
+  }
+  const isCurrent = data.current?.model && data.current.model === data.model && data.current.provider === data.provider
+  const listId = 'accounts-model-ids'
+
+  return jsxs('div', {
+    className: 'flex flex-col gap-4 py-2',
+    children: [
+      jsxs('div', {
+        className: 'flex flex-col gap-1 rounded-lg bg-(--ui-stroke-tertiary)/30 p-3 text-sm',
+        children: [
+          jsx('span', { className: 'font-medium', children: 'How it works' }),
+          jsx('span', { className: 'text-(--ui-text-secondary)', children: 'Auto is the recommended choice: the context window and output length follow the model (NanoGPT reports its real limits for every model). Change a value only when you need to; Advanced settings stay Default unless you set them. Settings apply to new messages at once.' })
+        ]
+      }),
+      jsxs(Card, {
+        title: 'Model',
+        right: isCurrent ? 'the current chat\'s model' : data.current?.model ? '' : 'Hermes\'s default model',
+        children: [
+          jsxs('div', {
+            className: 'flex flex-wrap items-center gap-2',
+            children: [
+              jsx(Input, { value: draft.provider, placeholder: 'provider', className: 'h-8 w-32', onChange: e => setDraft({ ...draft, provider: e.target.value }) }),
+              jsx(Input, { value: draft.model, placeholder: 'model id', list: listId, className: 'h-8 min-w-64 flex-1', onChange: e => setDraft({ ...draft, model: e.target.value }), onKeyDown: e => { if (e.key === 'Enter') setPick({ ...draft }) } }),
+              jsx('datalist', { id: listId, children: (models.data?.models || []).slice(0, 1500).map(m => jsx('option', { value: m.id, children: m.name !== m.id ? m.name : undefined }, m.id)) }),
+              jsx(Button, { size: 'sm', variant: 'outline', disabled: !draft.model.trim(), onClick: () => setPick({ ...draft }), children: 'Open' }),
+              data.current?.model && !isCurrent && jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => setPick({ provider: '', model: '' }), children: 'Current chat\'s model' })
+            ]
+          }),
+          jsx('span', { className: small, children: modelLine(data) || (nano && !data.nanogpt?.catalog_known ? 'NanoGPT\'s model list is still loading: reopen in a moment.' : 'No details known for this model.') })
+        ]
+      }),
+      jsx(Choice, {
+        value: scope, onChange: setScope,
+        options: [['model', `This model${data.model ? `: ${data.model}` : ''}`, 'Settings for this model on this provider'], ['default', 'All models', 'Used by every model that has no setting of its own']]
+      }),
+      jsxs(Card, {
+        title: 'Context and output',
+        children: [
+          scope === 'model' && jsx(TokenSetting, {
+            label: 'Context window', mode: form.ctxMode, value: form.ctx, disabled: busy || !data.model,
+            setMode: m => setForm({ ...form, ctxMode: m }), setValue: v => setForm({ ...form, ctx: v }),
+            autoText: d.context ? `${num(d.context)} tokens (${d.context_source})` : 'Hermes decides',
+            note: form.ctxMode === 'custom' ? 'Saved in Hermes\'s own model settings (model_overrides), so compaction uses it too. Set it lower to compact earlier and spend less per message.' : ''
+          }),
+          jsx(TokenSetting, {
+            label: 'Max output', mode: form.outMode, value: form.out, disabled: busy,
+            setMode: m => setForm({ ...form, outMode: m }), setValue: v => setForm({ ...form, out: v }),
+            autoText: scope === 'default' ? 'each model\'s own Auto' : d.auto_max_output ? `${num(d.auto_max_output)} tokens (recommended)` : 'the provider\'s default',
+            note: d.model_max_output ? `This model accepts up to ${num(d.model_max_output)}; a larger number is lowered to that. Thinking counts toward the output.` : (scope === 'default' ? 'Lowered to each model\'s own limit where it is known.' : '')
+          })
+        ]
+      }),
+      nano && scope === 'model' && data.model && jsx(ProviderPicker, { data, routing: form.routing, setRouting: r => setForm({ ...form, routing: r }), disabled: busy }),
+      jsx(Advanced, { fields: data.fields, sampling: form.sampling, setSampling: s => setForm({ ...form, sampling: s }), disabled: busy, scope }),
+      jsxs('div', {
+        className: 'flex flex-wrap items-center gap-2',
+        children: [
+          jsx(Button, { size: 'sm', disabled: busy || (scope === 'model' && !data.model), onClick: save, children: busy ? 'Saving…' : 'Save' }),
+          jsx(Button, {
+            size: 'sm', variant: 'outline', disabled: busy,
+            onClick: () => setForm({ ctxMode: 'auto', ctx: '', outMode: 'auto', out: '', sampling: {}, routing: null }),
+            children: 'Back to Auto and Default'
+          }),
+          nano && jsx(Button, {
+            size: 'sm', variant: 'ghost', disabled: busy,
+            title: 'Re-reads NanoGPT\'s public model list: context windows, output limits, reasoning levels',
+            onClick: async () => { try { host.notify({ kind: 'info', message: (await rest('/nanogpt/catalog/refresh', { method: 'POST', body: {} })).message }); query.refetch() } catch (e) { host.notifyError(e, 'Could not refresh') } },
+            children: 'Refresh NanoGPT model list'
+          })
+        ]
+      })
+    ]
+  })
+}
+
 export default {
   id: ID,
   name: 'Accounts',
@@ -470,7 +777,10 @@ export default {
       id: 'settings',
       title: 'Accounts',
       icon: 'key',
-      render: () => jsx(SettingsPage, {})
+      render: () => jsx(SettingsPage, {}),
+      children: [
+        { id: 'models', title: 'Model settings', render: () => jsx(ModelSettingsPage, {}) }
+      ]
     })
   }
 }

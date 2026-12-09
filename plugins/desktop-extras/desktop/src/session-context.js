@@ -7,6 +7,8 @@
 
 const TAB_ID = 'desktop-extras.context'
 let rest = null // scope.rest, set in start(): the door to dashboard/plugin_api.py
+// Settings → Plugins → Accounts → Model settings (pluginSettingsHref('accounts', 'models')).
+const MODEL_SETTINGS_HREF = '/settings?tab=plugins&plugin=accounts&ppage=models'
 let closeTab = null // closes the Context tab if it is open; the feature closes it when switched off
 
 // ── formatting ───────────────────────────────────────────────────────────────
@@ -270,6 +272,14 @@ function MeterPanel({ close }) {
         ? jsx(Breakdown, { categories, segmentTotal })
         : note(busy ? 'Updates when the reply finishes.' : breakdown.isLoading ? 'Loading…' : 'No breakdown for this chat yet.'),
       compactRow,
+      // Context window, max output and the rest live in Accounts → Model settings (that plugin owns the
+      // providers and the request hook); this is the shortcut to them for the chat's model.
+      jsx(Button, {
+        size: 'xs', variant: 'ghost', className: 'w-full justify-start',
+        title: 'Accounts plugin: context window, max output, NanoGPT provider and sampling settings for this model',
+        onClick: () => { close?.(); host.navigate(MODEL_SETTINGS_HREF) },
+        children: 'Context and output settings…'
+      }),
       // ── what Hermes's meter does not show ──
       jsx(Heading, { children: 'This chat so far' }),
       details,

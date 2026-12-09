@@ -105,7 +105,8 @@ class SwitchingCase(StoreCase):
     def test_keys_use_adopts_builtin_env_keys_for_paid_providers(self):
         self.env["OPENCODE_GO_API_KEY"] = "oc-go-builtin"
         self.assertIn("opencode now starts with key 'main'", self.slash("use opencode main"))
-        self.assertEqual(opencode.active_account().env_var, "OPENCODE_GO_API_KEY")
+        self.assertEqual(opencode.active_account().env_var, "OPENCODE_API_KEY_MAIN")
+        self.assertEqual(self.env["OPENCODE_API_KEY_MAIN"], "oc-go-builtin")
 
 
 if __name__ == "__main__":

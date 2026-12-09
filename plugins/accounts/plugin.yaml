@@ -1,7 +1,7 @@
 name: accounts
 label: Accounts
 kind: standalone
-version: 2.0.0
+version: 2.1.0
 author: Fox
 description: >
   Save several API keys per provider and switch between them without a
@@ -14,5 +14,10 @@ description: >
   you turn auto-switch on for them). Also adds the free-tier providers to the
   model picker and NanoGPT image generation. The terminal commands (hermes
   keys / nanogpt / opencode) and /keys in a chat still work.
+  Model settings (the page under Accounts): context window and max output on
+  Auto or a number you choose, the NanoGPT provider that serves a model (Auto by
+  default), and Advanced sampling settings (temperature, top P, top K...) that
+  stay Default until you set them. NanoGPT models get their real context window,
+  output limit and reasoning levels from NanoGPT's own model list.
 provides_tools: []
 provides_hooks: []
