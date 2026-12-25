@@ -77,7 +77,8 @@ def _looks_secret(name: str, value: str) -> bool:
 
 def _common_words() -> set[str]:
     """English words, so a key label like 'future' is not flagged on every 'from __future__'."""
-    candidates = [hermes_home() / "desktop-plugins" / "word-suggest" / "src" / "words.txt"]
+    candidates = [hermes_home() / "plugins" / "desktop-extras" / "desktop" / "src" / "words.txt",
+                  hermes_home() / "desktop-plugins" / "word-suggest" / "src" / "words.txt"]
     for path in candidates:
         try:
             return set(path.read_text(encoding="utf-8").split())

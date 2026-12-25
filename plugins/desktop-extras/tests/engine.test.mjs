@@ -131,3 +131,27 @@ test('arrow keys: a strip drawn below the line is entered with Down and left wit
   assert.deepEqual(stripKey(below, key('ArrowDown')), { selected: 0, handled: true })
   assert.deepEqual(stripKey({ ...below, selected: 0 }, key('ArrowUp')), { selected: -1, handled: true })
 })
+
+test('a pasted key is never learned, and one stored by an older version is dropped', async () => {
+  const { looksSecret } = await import('../desktop/src/engine.mjs')
+  const fake = (...parts) => parts.join('') // split, so a secret scanner does not trip over this file
+  const keys = [fake('sk-', 'proj-a1B2c3D4e5F6g7H8'), fake('gh', 'p_16C7e42F292c6912E7710c83'), fake('AIza', 'SyD3kF8s2Lq9XzP1'),
+    fake('nvapi-', 'x9Yk2LmP4qR7'), 'Zk39fjQ2mv81LxP0', 'f47ac10b-58cc-4372-a567-0e02b2c3d479', 'e3b0c44298fc1c149afb']
+  for (const key of keys) assert.ok(looksSecret(key), key)
+  for (const word of ['NanoGPT', 'deepseek-v4.1-flash-1017', 'minimax-m4', 'gpt-5.6', 'Qwen3-235B-A22B', 'kimi-k2.6', 'Lab-Fox',
+    'internationalization', 'key-value', 'token-count', 'sk-learn', 'v2.1.0', 'NousResearch']) assert.ok(!looksSecret(word), word)
+
+  const engine = createEngine('the and', { [keys[4]]: 2, NanoGPT: 2 })
+  assert.deepEqual(engine.learnedCounts(), { NanoGPT: 2 })
+  engine.learn(`here is my key ${keys[0]} thanks`)
+  assert.ok(!Object.keys(engine.learnedCounts()).some(word => word.includes('a1B2')))
+})
+
+test('Tab is left to Hermes while it shows its own grey text; the words stay one Up away', () => {
+  const strip = { count: 3, selected: -1, above: true, hermesTab: true }
+  assert.equal(stripKey(strip, { key: 'Tab' }), null)
+  assert.equal(stripKey(strip, { key: 'ArrowRight' }), null)
+  assert.deepEqual(stripKey(strip, { key: 'ArrowUp' }), { selected: 0, handled: true })
+  assert.deepEqual(stripKey({ ...strip, selected: 1 }, { key: 'Tab' }), { accept: 1, handled: true })
+  assert.deepEqual(stripKey({ ...strip, hermesTab: false }, { key: 'Tab' }), { accept: 0, handled: true })
+})

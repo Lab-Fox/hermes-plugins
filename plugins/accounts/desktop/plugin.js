@@ -636,6 +636,39 @@ function modelLine(data) {
   return bits.join(' · ')
 }
 
+const summary = row => [
+  row.context_window && `context ${num(row.context_window)}`,
+  row.max_output && `output ${num(row.max_output)}`,
+  row.nanogpt_provider && `provider ${row.nanogpt_provider.id}${row.nanogpt_provider.strict ? ' only' : ''}`,
+  ...Object.entries(row.sampling || {}).map(([name, value]) => `${(FIELD_TEXT[name] || [name])[0].toLowerCase()} ${value}`)
+].filter(Boolean).join(' · ')
+
+/** Every model with settings of its own, so a value set weeks ago is not forgotten. */
+function Customised({ rows, shown, onOpen, onReset, disabled }) {
+  if (!rows?.length) return null
+  return jsx(Card, {
+    title: 'Models you changed',
+    right: String(rows.length),
+    children: rows.map(row => {
+      const open = shown.provider === row.provider && shown.model === row.model
+      return jsxs('div', {
+        className: 'flex flex-wrap items-center gap-2 text-xs',
+        children: [
+          jsx('span', { className: 'text-sm', children: row.model }),
+          jsx('span', { className: small, children: `${row.provider} · ${summary(row)}` }),
+          jsxs('span', {
+            className: 'ml-auto flex gap-1',
+            children: [
+              !open && jsx(Button, { size: 'xs', variant: 'ghost', disabled, onClick: () => onOpen(row), children: 'Open' }),
+              jsx(Button, { size: 'xs', variant: 'ghost', disabled, title: 'Back to Auto and Default for this model', onClick: () => onReset(row), children: 'Reset' })
+            ]
+          })
+        ]
+      }, `${row.provider}|${row.model}`)
+    })
+  })
+}
+
 function ModelSettingsPage() {
   const sid = useValue(host.state.focusedStoredSessionId)
   const client = useQueryClient()
@@ -673,6 +706,21 @@ function ModelSettingsPage() {
 
   const d = data.detected || {}
   const nano = data.provider === 'nanogpt'
+  const reset = async row => {
+    setBusy(true)
+    try {
+      const next = await rest('/model-settings', { method: 'POST', body: {
+        provider: row.provider, model: row.model, scope: 'model', values: {}, set_context: true, context_window: null,
+        session: sid || '', view_provider: data.provider, view_model: data.model
+      } })
+      client.setQueryData([...MODEL_SETTINGS, pick.provider, pick.model, sid || ''], next)
+      host.notify({ kind: 'info', message: `${row.model} is back to Auto and Default.` })
+    } catch (error) {
+      host.notifyError(error, 'The settings were not reset')
+    } finally {
+      setBusy(false)
+    }
+  }
   const save = async () => {
     setBusy(true)
     try {
@@ -681,7 +729,7 @@ function ModelSettingsPage() {
         sampling: Object.fromEntries(Object.entries(form.sampling).filter(([, v]) => v !== '' && v != null).map(([k, v]) => [k, Number(v)])),
         nanogpt_provider: scope === 'model' && nano ? form.routing : null
       }
-      const body = { provider: data.provider, model: data.model, scope, values }
+      const body = { provider: data.provider, model: data.model, scope, values, session: sid || '' }
       if (scope === 'model') Object.assign(body, { set_context: true, context_window: form.ctxMode === 'custom' && form.ctx ? Number(form.ctx) : null })
       const next = await rest('/model-settings', { method: 'POST', body })
       client.setQueryData([...MODEL_SETTINGS, pick.provider, pick.model, sid || ''], next)
@@ -762,7 +810,8 @@ function ModelSettingsPage() {
             children: 'Refresh NanoGPT model list'
           })
         ]
-      })
+      }),
+      jsx(Customised, { rows: data.customised, shown: data, disabled: busy, onReset: reset, onOpen: row => { setScope('model'); setPick({ provider: row.provider, model: row.model }) } })
     ]
   })
 }

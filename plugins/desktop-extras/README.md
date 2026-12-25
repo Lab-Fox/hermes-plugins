@@ -1,6 +1,6 @@
 # Desktop Extras
 
-Version 2.0.0, by Fox. Two small Hermes Desktop features in one plugin. Each has its own switch, and
+Version 2.1.0, by Fox. Two small Hermes Desktop features in one plugin. Each has its own switch, and
 turning one off leaves the other running. It replaces two older plugins: **session-context** (1.0) and the
 Desktop-only **word-suggest**.
 
@@ -32,10 +32,14 @@ in a chat.
   to typing. It only runs when the caret is at the end of the draft, however long the message is, and
   follows the caret when the box or the chat scrolls. It skips slash commands, `@` references, paths and
   numbers.
+- **Next to Hermes's own grey text**: Hermes can show the rest of an earlier message in grey, which Tab takes
+  too. While it does, Tab takes the grey text and the words are one **Up** away; the settings page can give Tab
+  to the first word instead (Right arrow or End still takes the grey text).
 - **Spelling fixes**: right-click a misspelled word in the message box for corrections, or for **Add "word"
-  to my words**.
+  to my words**, which also teaches Hermes's own spell checker so the underline goes. Hermes has fixes of its own
+  when Windows knows the language; the settings page can turn these off if you see both.
 - **Your own words**: a word that is not in the dictionary and that you send twice (a name, a model id) is
-  learned and suggested first. Learned words stay on this PC, in the app's local storage.
+  learned and suggested first. Anything that looks like a key, token or id is never stored. Learned words stay on this PC, in the app's local storage.
 - **Hiding the Windows suggestion popup**: Windows draws its own popup, which cannot type into Hermes's
   message box. The plugin can tell Windows the box is a different kind of field (`inputmode` url, email or
   numeric), which Windows leaves alone. Which method works depends on the Windows version, so the settings

@@ -229,6 +229,16 @@ class Features:
     connectors: bool = False    # hosted connectors are switched on
 
 
+@dataclass(frozen=True)
+class Options:
+    """What the user switched on in the plugin's settings."""
+
+    suggest: bool = True   # name installed skills, tools and connectors that fit the message
+    search: bool = True    # say when outside information would help
+    stuck: bool = True     # note repeated failures
+    never: frozenset[str] = frozenset()  # lower-cased names never to suggest
+
+
 class TurnHinter:
     """Per-session memory so the same suggestion is not repeated every message."""
 
@@ -246,19 +256,24 @@ class TurnHinter:
             self.sessions.popitem(last=False)
         return state
 
-    def hint(self, session: str, message: str, index: Index | None, features: Features) -> str | None:
+    def hint(self, session: str, message: str, index: Index | None, features: Features,
+             options: Options | None = None) -> str | None:
+        options = options or Options()
         text = clip_message(message if isinstance(message, str) else "")
         state = self._state(session or "-")
         state.turn += 1
         if not text.strip() or _SMALL_TALK.match(text) or len(terms(text)) < 2:
             return None
         lower = text.lower()
-        picks = [item for _score, item in (index.rank(text) if index else [])
-                 if item.name.lower() not in lower  # the user named it already
-                 and state.turn - state.last_item.get(item.name, -100) >= self.REPEAT_AFTER]
-        web = (bool(features.web_tools) and needs_outside_info(text)
+        ranked = index.rank(text, limit=4 + len(options.never)) if index and options.suggest else []
+        picks = [item for _score, item in ranked
+                 if item.name.lower() not in options.never
+                 and item.name.lower() not in lower  # the user named it already
+                 and state.turn - state.last_item.get(item.name, -100) >= self.REPEAT_AFTER][:4]
+        web = (options.search and bool(features.web_tools) and needs_outside_info(text)
                and state.turn - state.last_web >= self.WEB_EVERY)
-        apps = [a for a in (named_apps(text) if features.connectors and features.tool_search else [])
+        apps = [a for a in (named_apps(text) if options.suggest and features.connectors
+                                                     and features.tool_search else [])
                 if state.turn - state.last_app.get(a, -100) >= self.REPEAT_AFTER]
         if not picks and not web and not apps:
             return None
@@ -464,12 +479,17 @@ def signature(tool_name: str, args: dict, error: str) -> str:
     return f"{tool_name}|{head}|{text}"
 
 
+_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+")
+_LONG_TOKEN = re.compile(r"(?<![\w])(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[\w-]{20,}(?![\w])")
+
+
 def search_phrase(error: str) -> str:
-    """A short, searchable form of the error: one line, no local paths, no quotes or markup."""
+    """A short, searchable form of the error: one line, no local paths, no quotes or markup, and nothing that
+    should not be typed into a search engine (keys, ids, email addresses)."""
     rows = [r.strip() for r in error[-4000:].splitlines() if r.strip()]
     best = next((r for r in reversed(rows) if re.search(r"error|exception|failed|fatal|cannot|not found", r, re.I)),
                 rows[-1] if rows else "")
-    best = _PATH.sub("<path>", best)
+    best = _LONG_TOKEN.sub("", _EMAIL.sub("", _PATH.sub("<path>", best)))
     best = re.sub(r"[\"'`<>\[\]{}|\\]", " ", best)  # nothing that could close the quote or look like markup
     return _clip(best, 110)
 

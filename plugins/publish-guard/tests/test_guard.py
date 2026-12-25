@@ -180,6 +180,106 @@ class ParseTest(unittest.TestCase):
             self.assertEqual(self.kinds(command), [], command)
 
 
+class ShellReadingTest(unittest.TestCase):
+    """What bash treats as text must not be read as a command, and must not hide one."""
+
+    def pushes(self, command, **k):
+        return [a for a in core.parse_publish_actions(command, **k) if a.pushes_history]
+
+    def test_an_apostrophe_in_text_does_not_hide_the_push(self):
+        for command in ("cat > a.md <<'EOF'\nit's done\nEOF\ngit push origin main", "# don't forget\ngit push",
+                        "echo don\\'t && git push", "echo don't && git push",
+                        "cat <<-X\n\tisn't\n\tX\ngit push", "git status # it's fine\ngit push"):
+            self.assertEqual(len(self.pushes(command)), 1, command)
+
+    def test_text_that_mentions_a_push_is_not_one(self):
+        for command in ("cat > README.md <<'EOF'\nrun:\ngit push origin main\nEOF", "# git push\nls",
+                        "echo 'git push; git push'", 'git log --grep "git push && x"'):
+            self.assertEqual(self.pushes(command), [], command)
+
+    def test_redirections_are_not_arguments(self):
+        for command in ("git push 2>&1", "git push >/dev/null 2>&1", "git push &> log.txt", "git push 2>&1 | tail -3"):
+            action = self.pushes(command)[0]
+            self.assertEqual((action.remote, action.refspecs), ("", []), command)
+        action = self.pushes("cd repo 2>/dev/null && git push origin main 2>&1")[0]
+        self.assertEqual((action.directory, action.remote, action.refspecs), ("repo", "origin", ["main"]))
+
+    def test_commands_inside_substitutions_and_stdin(self):
+        for command in ("echo $(git push)", "x=$(git push origin main)", 'echo "`git push`"', "bash <<'EOF'\ngit push\nEOF",
+                        "bash <<< 'git push'", "echo 'git push' | bash", "cat <<EOF\n$(git push)\nEOF",
+                        "cat > d.sh <<'EOF'\ngit push\nEOF\nbash d.sh", "uv run git push", "source x.sh"):
+            self.assertEqual(len(self.pushes(command, read_script=lambda p: "git push" if p == "x.sh" else None)), 1,
+                             command)
+
+    def test_a_subshell_keeps_its_cd_to_itself(self):
+        self.assertEqual([a.directory for a in self.pushes("(cd a && git push); git push")], ["a", ""])
+        self.assertEqual(self.pushes('cd "$(git rev-parse --show-toplevel)" && git push')[0].directory, ".")
+
+    def test_npm_scripts_and_make_targets_are_looked_into(self):
+        files = {"package.json": json.dumps({"scripts": {"release": "npm run build && git push --follow-tags",
+                                                         "build": "tsc", "ship": "npm publish"}}),
+                 "Makefile": "all:\n\techo hi\n\nrelease: tag\n\t@echo done\n\ntag:\n\tgit push --tags\n"}
+        kinds = lambda c: [a.kind for a in core.parse_publish_actions(c, read_script=files.get)]  # noqa: E731
+        self.assertEqual(kinds("npm run release"), ["git-push"])
+        self.assertEqual(kinds("yarn ship"), ["package"])
+        self.assertEqual(kinds("npm run build"), [])
+        self.assertEqual(kinds("make release"), ["git-push"])
+        self.assertEqual(kinds("make"), [])
+        self.assertEqual(kinds("npm run nope"), [])
+
+    def test_odd_commands_never_crash(self):
+        import random
+        for command in ("gh", "uv run", "uv tool", "uvx", "pipx run", "npx", "git", "python -m", "curl", "make", "hf upload",
+                        "bash", "npm run", "gh api", "gh release upload", "vercel", "git commit", "git add"):
+            core.parse_publish_actions(command, read_script=lambda p: "{")
+        rng, words = random.Random(7), ["git", "push", "gh", "api", "-F", "'", '"', "$(", ")", "`", "<<EOF", "\n", "EOF",
+                                        "&&", "|", ">", "2>&1", "uv", "run", "-m", "commit", "add", "npm", "#", "\\"]
+        for _ in range(3000):
+            core.parse_publish_actions(" ".join(rng.choice(words) for _ in range(rng.randint(1, 12))))
+
+
+class SeenFilesTest(unittest.TestCase):
+    """Every file a command names is a file that gets checked."""
+
+    def one(self, command):
+        return core.parse_publish_actions(command)[0]
+
+    def test_options_do_not_swallow_files(self):
+        self.assertEqual(self.one("gh release upload v1 --clobber dist/app.zip").files, ["dist/app.zip"])
+        self.assertEqual(self.one("uv run --with twine twine upload -r testpypi dist/x.whl").files, ["dist/x.whl"])
+        self.assertEqual(self.one("gh gist edit abc123 -a new.md").files, ["new.md"])
+
+    def test_attached_and_clustered_options(self):
+        url = " https://api.github.com/repos/a/b/issues"
+        for command in ("curl -d@p.json", "curl -sSd@p.json", "curl -sXPOST -d @p.json", "curl --data=@p.json",
+                        "curl -Ff=@p.json", "curl -T p.json", "wget --post-file=p.json", "http POST f@p.json",
+                        "Invoke-RestMethod -Method Post -InFile p.json"):
+            self.assertEqual(self.one(command + url).files, ["p.json"], command)
+        self.assertEqual(self.one("curl -d'{\"a\": 1}'" + url).text, '{"a": 1}')
+        self.assertEqual(self.one("gh pr -R o/r create -bhello").text, "hello")
+
+    def test_text_from_a_heredoc_is_read_instead_of_refused(self):
+        for command in ("gh release create v1 --notes-file - <<'EOF'\nit's out\nEOF",
+                        "gh gist create - <<'EOF'\nit's out\nEOF",
+                        "gh pr create -b \"$(cat <<'EOF'\nit's out\nEOF\n)\""):
+            action = self.one(command)
+            self.assertEqual(action.kind, "files", command)
+            self.assertIn("it's out", action.text)
+        self.assertEqual(self.one("gh gist create - <<EOF\n$SECRET\nEOF").kind, "stdin")
+        self.assertEqual(self.one('gh pr create -b "$(cat notes.md)"').files, ["notes.md"])
+
+    def test_uploads_beyond_git(self):
+        self.assertEqual((self.one("hf upload me/m ./out").files, self.one("hf upload me/m ./out").public), (["./out"], True))
+        self.assertFalse(self.one("hf upload me/m . --private").public)
+        self.assertEqual(self.one("npx @vscode/vsce publish").package_tool, "vsix")
+        for command, folder in (("vercel --prod", "."), ("netlify deploy --dir=dist", "dist"), ("npx wrangler deploy", "."),
+                                ("wrangler pages deploy out", "out"), ("npx gh-pages -d build", "build")):
+            action = self.one(command)
+            self.assertEqual((action.files, action.secrets_only, action.public), ([folder], True, False), command)
+        for command in ("vercel env ls", "vercel --version", "vercel logs x", "netlify dev", "wrangler dev", "hf download x"):
+            self.assertEqual(core.parse_publish_actions(command), [], command)
+
+
 class ScanLineTest(unittest.TestCase):
     def kinds(self, line, config_like=False):
         return sorted({f.kind for f in core.scan_line(line, "f:1", PROFILE, REDACT, config_like)})
@@ -356,6 +456,71 @@ class HookTest(unittest.TestCase):
         self.assertEqual(decision["action"], "approve")
         self.assertIn("PUBLIC", decision["message"])
 
+    def test_a_commit_made_in_the_same_line_is_checked(self):
+        root = self.repo({"main.py": "print(1)\n", "sub/a.txt": "a\n", ".gitignore": "private.txt\n"})
+        write(root, {"new.py": f"KEY = '{FAKE_KEY}'\n", "private.txt": FAKE_KEY})
+        for command in ("git add -A && git commit -m x && git push", "git add new.py && git commit -m x && git push 2>&1",
+                        "git add . && git commit -qm x && git pull --rebase && git push", "git add *.py; git commit -m x; git push"):
+            decision = self.call(command, workdir=root)
+            self.assertEqual((decision or {}).get("action"), "block", command)
+            self.assertIn("new.py:1", decision["message"])
+            self.assertNotIn(FAKE_KEY, decision["message"])
+        write(root, {"new.py": "x = 1\n", "sub/a.txt": "b\n"})
+        for command in ("git add -A && git commit -m x && git push", "git commit -am 'fix' && git push",
+                        "git checkout -b f && git add . && git commit -m \"$(cat <<'EOF'\nit's ok\nEOF\n)\" && git push -u origin f",
+                        "cd sub && git add a.txt && git commit -m x && git push"):
+            self.assertIsNone(self.call(command, workdir=root), command)
+        write(root, {"other.txt": FAKE_KEY})
+        self.assertIsNone(self.call("git add new.py && git commit -m x && git push", workdir=root), "file not added")
+        self.assertEqual(self.call("git add -f private.txt && git commit -m x && git push", workdir=root)["action"], "block")
+        os.remove(Path(root) / "other.txt")
+        message = f"use {FAKE_KEY}"
+        self.assertEqual(self.call(f"git commit -am '{message}' && git push", workdir=root)["action"], "block")
+        write(root, {"main.py": f"KEY = '{FAKE_KEY}'\n"})
+        self.assertEqual(self.call("git commit -am x && git push", workdir=root)["action"], "block")
+        self.assertIsNone(self.call("git add new.py && git commit -m x", workdir=root), "a commit alone is not a push")
+
+    def test_a_commit_after_unknown_steps_must_be_split(self):
+        root = self.repo({"main.py": "print(1)\n"})
+        write(root, {"main.py": "print(2)\n"})
+        for command in ("npm run build && git add -A && git commit -m x && git push",
+                        "echo hi > a.txt && git add a.txt && git commit -m x && git push",
+                        "git config user.email me@x.io && git commit -am x && git push",
+                        "GIT_AUTHOR_EMAIL=me@x.io git commit -am x && git push",
+                        "git commit -am x && git commit --allow-empty -m y && git push",
+                        "git stash pop && git commit -am x && git push"):
+            decision = self.call(command, workdir=root)
+            self.assertEqual((decision or {}).get("action"), "block", command)
+            self.assertIn("push in the next one", decision["message"])
+
+    def test_first_commit_of_a_new_repository(self):
+        root = tempfile.mkdtemp(prefix="publish-guard-new-")
+        self.dirs.append(root)
+        run("git", "init", "-q", "-b", "main", cwd=root)
+        write(root, {"a.py": f"K = '{FAKE_KEY}'\n"})
+        self.assertEqual(self.call("git add -A && git commit -m x && git push -u origin main", workdir=root)["action"], "block")
+        write(root, {"a.py": "K = 1\n"})
+        run("git", "config", "user.email", "1+x@users.noreply.github.com", cwd=root)
+        self.assertIsNone(self.call("git add -A && git commit -m x && git push -u origin main", workdir=root))
+
+    def test_wildcards_missing_files_and_folders(self):
+        root = self.repo({"main.py": "print(1)\n"})
+        write(root, {"dist/a.txt": "fine\n", "dist/b.txt": f"{FAKE_KEY}\n"})
+        self.assertEqual(self.call("gh release create v1 dist/*.txt", workdir=root)["action"], "block")
+        self.assertIsNone(self.call("gh release create v1 dist/a.*", workdir=root))
+        self.assertIn("Create it first", self.call("gh release create v1 nope.zip", workdir=root)["message"])
+        self.assertEqual(self.call("hf upload me/m dist", workdir=root)["action"], "block")
+        self.assertEqual(self.call("vercel --prod", workdir=root)["action"], "block")
+        write(root, {"dist/b.txt": "path C:/Users/Alice/x\n"})
+        self.assertIsNone(self.call("vercel --prod", workdir=root), "a deploy only looks for keys")
+        self.assertEqual(self.call("hf upload me/m dist", workdir=root)["action"], "block")
+        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as handle:
+            handle.write(FAKE_KEY)
+        self.addCleanup(os.remove, handle.name)
+        if sys.platform == "win32":
+            self.assertEqual(self.call(f"gh issue create -t x -F /tmp/{Path(handle.name).name}", workdir=root)["action"],
+                             "block", "Git Bash's /tmp")
+
     def test_making_a_repo_public_scans_its_history(self):
         root = self.repo({"app.py": f"KEY = '{FAKE_KEY}'\n"})
         self.assertEqual(self.call("gh repo edit --visibility public", workdir=root)["action"], "block")
@@ -401,7 +566,16 @@ class HookTest(unittest.TestCase):
             "code": "import subprocess; subprocess.run(['git','push','origin','main'])"})["action"], "block")
         self.assertEqual(guard._on_pre_tool_call(tool_name="process_manage", args={
             "action": "submit", "data": "git push origin main"})["action"], "block")
-        self.assertIsNone(guard._on_pre_tool_call(tool_name="execute_code", args={"code": "print(2 + 2)"}))
+        run_code = lambda code: guard._on_pre_tool_call(tool_name="execute_code", args={"code": code})  # noqa: E731
+        api = "https://api.github.com/repos/a/b"
+        for code in ("print(2 + 2)", f"r = requests.get('{api}', params={{'q': 1}})\ndata = r.json()",
+                     f"req = urllib.request.Request('{api}', headers={{'Accept': 'x'}})\nurllib.request.urlopen(req)"):
+            self.assertIsNone(run_code(code), code)
+        for code in (f"requests.post('{api}/issues', json={{'title': 'x'}})", f"requests.request(m, '{api}')",
+                     f"urllib.request.urlopen('{api}', data=b'x')", f"urllib.request.Request('{api}', body)",
+                     f"httpx.Client().request('GET', '{api}')", f"os.system('curl {api} -d x')",
+                     "HfApi().upload_folder(folder_path='.', repo_id='me/x')"):
+            self.assertEqual((run_code(code) or {}).get("action"), "block", code)
 
     def test_ordinary_commands_are_untouched(self):
         for command in ("ls -la", "git status", "git commit -m x", "npm install", "pytest", "git log --oneline",

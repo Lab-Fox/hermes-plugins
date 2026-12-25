@@ -1,10 +1,11 @@
 name: resourceful
 label: Resourceful
 kind: standalone
-version: 1.0.0
+version: 1.1.0
 author: Fox
 description: >
-  Makes the agent use what it already has. Nothing to set up: once on, it gives
+  Makes the agent use what it already has. Nothing to set up (the gear icon here
+  turns each kind of hint on or off): once on, it gives
   the agent standing rules (search the web when stuck, reuse existing
   libraries, load the installed skills), names the installed skills and plugin
   tools that fit each message, and when a tool fails the same way twice tells
@@ -15,3 +16,24 @@ provides_hooks:
   - pre_llm_call
   - transform_tool_result
   - post_tool_call
+config_schema:
+  suggest_installed:
+    type: bool
+    default: true
+    label: Suggest installed skills and tools
+    description: Names the skills, plugin tools and connectors that fit each message.
+  suggest_search:
+    type: bool
+    default: true
+    label: Suggest searching the web
+    description: Says so when a message needs outside information (docs, an error, a library).
+  stuck_notes:
+    type: bool
+    default: true
+    label: Notice when the agent is stuck
+    description: When a tool fails the same way twice, tells the agent to look the error up instead of guessing again.
+  never_suggest:
+    type: list
+    default: []
+    label: Never suggest these
+    description: Names of skills or tools to leave out. A JSON list, e.g. ["image_generate"].

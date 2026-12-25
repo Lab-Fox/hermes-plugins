@@ -7,6 +7,7 @@ out reports itself as incomplete, and the caller blocks rather than guessing.
 
 from __future__ import annotations
 
+import glob
 import io
 import json
 import os
@@ -188,20 +189,76 @@ def scan_history(root: str, action: core.PublishAction, profile: core.Profile, r
     return result
 
 
+_WORKING = "not committed yet"
+
+
+def scan_pending(root: str, where: str, pending: core.PendingCommit, git_dir: str, profile: core.Profile, redact,
+                 deadline: Deadline) -> ScanResult:
+    """What `git commit` earlier in the same command line will record, read from the files as they are now."""
+    result = ScanResult(scanned="the changes about to be committed")
+    specs = [p for p in pending.paths if p]
+    everything = "" in pending.paths
+
+    def listed(*args: str, directory: str = root) -> list[str]:
+        done = git(directory, *args, timeout=deadline.left(10), git_dir=git_dir)
+        if done.returncode != 0:
+            result.error = result.error or "git could not list the changes about to be committed"
+            return []
+        return [name for name in done.stdout.decode("utf-8", "replace").split("\0") if name]
+
+    try:
+        new = ["ls-files", "--others", "--full-name", "-z"] + ([] if pending.forced else ["--exclude-standard"])
+        untracked = listed(*new) if everything else listed(*new, "--", *specs, directory=where) if specs else []
+        born = git(root, "rev-parse", "--verify", "-q", "HEAD", timeout=5, git_dir=git_dir).returncode == 0
+        staged_new = [] if born else listed("ls-files", "--cached", "--full-name", "-z")
+        if result.error:
+            return result
+        for name in dict.fromkeys(untracked + staged_new):
+            files = scan_files([name], root, profile, redact, deadline)
+            result.findings += files.findings
+            result.incomplete = result.incomplete or files.incomplete
+        if born:
+            head = ["git", "-c", "core.quotePath=false"] + (["--git-dir", git_dir, "--work-tree", root] if git_dir
+                                                            else ["-C", root])
+            options = ["-U0", "--no-color", "--no-ext-diff", "--no-renames"]
+            _scan_patch(head + ["diff", "--cached", *options], root, git_dir, profile, redact, deadline, result)
+            if everything or pending.tracked:
+                _scan_patch(head + ["diff", *options], root, git_dir, profile, redact, deadline, result)
+            elif specs:
+                head = [*head[:-1], where] if not git_dir else head
+                _scan_patch(head + ["diff", *options, "--", *specs], root, git_dir, profile, redact, deadline, result)
+    except subprocess.TimeoutExpired:
+        result.error = "git took too long to list the changes about to be committed"
+        return result
+    if pending.message.strip():
+        result.findings += core.scan_text(pending.message, "the new commit's message", profile, redact)
+    if pending.message_files:
+        extra = scan_files(pending.message_files, where, profile, redact, deadline, must_exist=True)
+        result.findings += extra.findings
+    mail = os.environ.get("GIT_AUTHOR_EMAIL") or git_config(root, "user.email")
+    result.findings += core.check_author(mail, "the new commit's author", profile)
+    return result
+
+
 def _scan_log(root, revs, gd, profile, redact, deadline, result) -> None:
     fmt = "%x01%H%x02%an%x02%ae%x02%cn%x02%ce%n%B%x03"
     base = ["git", "-c", "core.quotePath=false"] + (["--git-dir", gd, "--work-tree", root] if gd else ["-C", root])
+    _scan_patch(base + ["log", "-p", "-U0", "--no-color", "--no-ext-diff", "--no-renames",
+                        "--diff-merges=first-parent", f"--max-count={MAX_COMMITS}", f"--format={fmt}", *revs],
+                root, gd, profile, redact, deadline, result)
+
+
+def _scan_patch(command, root, gd, profile, redact, deadline, result) -> None:
+    """Scan the added lines, commit messages and authors in the output of `git log -p` or `git diff`."""
     try:
-        proc = subprocess.Popen(
-            base + ["log", "-p", "-U0", "--no-color", "--no-ext-diff", "--no-renames", "--diff-merges=first-parent",
-                    f"--max-count={MAX_COMMITS}", f"--format={fmt}", *revs],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW,
-            env=_ENV)
+        proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                creationflags=_NO_WINDOW, env=_ENV)
     except OSError as exc:
         result.error = f"could not run git ({exc})"
         return
     seen_authors: set[str] = set()
-    path, line_no, commit, sha, in_message, message = "", 0, "", "", False, []
+    path, line_no, sha, in_message, message = "", 0, "", False, []
+    commit = _WORKING  # `git diff` prints no commit line
     try:
         for raw in proc.stdout:  # type: ignore[union-attr]
             if not deadline.spend(len(raw)):
@@ -210,16 +267,16 @@ def _scan_log(root, revs, gd, profile, redact, deadline, result) -> None:
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             if line.startswith("\x01"):
                 sha, a_name, a_mail, c_name, c_mail = (line[1:].split("\x02") + [""] * 5)[:5]
-                commit, in_message, message = sha[:7], True, []
+                commit, in_message, message = f"commit {sha[:7]}", True, []
                 for mail, role in ((a_mail, "author"), (c_mail, "committer")):
                     if mail and mail not in seen_authors:
                         seen_authors.add(mail)
-                        result.findings += core.check_author(mail, f"commit {commit} {role}", profile)
+                        result.findings += core.check_author(mail, f"{commit} {role}", profile)
                 continue
             if in_message:
                 if "\x03" in line:
                     message.append(line.split("\x03", 1)[0])
-                    result.findings += core.scan_text("\n".join(message), f"commit {commit} message", profile, redact)
+                    result.findings += core.scan_text("\n".join(message), f"{commit} message", profile, redact)
                     in_message = False
                 else:
                     message.append(line)
@@ -228,7 +285,7 @@ def _scan_log(root, revs, gd, profile, redact, deadline, result) -> None:
                 target = line[4:].rstrip("\t")
                 path = "" if target == "/dev/null" else re.sub(r"^b/", "", target.strip('"'))
                 if path:
-                    result.findings += core.check_path(path, f"{path} (commit {commit})")
+                    result.findings += core.check_path(path, f"{path} ({commit})")
                 continue
             if line.startswith(("--- ", "diff --git", "index ", "new file", "deleted file", "old mode", "new mode",
                                 "similarity", "rename ")):
@@ -239,12 +296,12 @@ def _scan_log(root, revs, gd, profile, redact, deadline, result) -> None:
                 continue
             if line.startswith("Binary files") and " and b/" in line:
                 bpath = line.split(" and b/", 1)[1].rsplit(" differ", 1)[0].strip('"')
-                result.findings += core.check_path(bpath, f"{bpath} (commit {commit})")
+                result.findings += core.check_path(bpath, f"{bpath} ({commit})")
                 _scan_binary_blob(root, gd, sha, bpath, commit, profile, redact, deadline, result)
                 continue
             if line.startswith("+") and path:
                 content = line[1:]
-                where = f"{path}:{line_no} (commit {commit})"
+                where = f"{path}:{line_no} ({commit})"
                 if content.startswith("version https://git-lfs.github.com/spec/"):
                     result.findings.append(core.Finding(core.REVIEW, "lfs", where, "a Git LFS file: its real "
                                                         "content is uploaded on push but cannot be scanned here", ""))
@@ -276,6 +333,9 @@ def decode_text(data: bytes) -> str | None:
 
 
 def _scan_binary_blob(root, gd, sha, path, commit, profile, redact, deadline, result) -> None:
+    if not sha:  # not committed yet: the file itself
+        result.findings += scan_files([path], root, profile, redact, deadline).findings
+        return
     try:
         done = git(root, "cat-file", "-p", f"{sha}:{path}", timeout=deadline.left(10), git_dir=gd)
     except subprocess.TimeoutExpired:
@@ -284,7 +344,7 @@ def _scan_binary_blob(root, gd, sha, path, commit, profile, redact, deadline, re
         return
     text = decode_text(done.stdout)
     if text is not None:
-        result.findings += core.scan_text(text, f"{path} (commit {commit})", profile, redact, path=path)
+        result.findings += core.scan_text(text, f"{path} ({commit})", profile, redact, path=path)
 
 
 def _scan_tag_messages(root, gd, profile, redact, deadline, result) -> None:
@@ -303,8 +363,16 @@ def _scan_tag_messages(root, gd, profile, redact, deadline, result) -> None:
 
 
 def scan_files(paths: list[str], base: str, profile: core.Profile, redact, deadline: Deadline,
-               label: str = "") -> ScanResult:
+               label: str = "", must_exist: bool = False) -> ScanResult:
+    """Scan files named by a command. ``must_exist``: a name that is not a file yet is a finding, because the
+    command that publishes it would send something nobody looked at."""
+    if must_exist:
+        paths, missing = _expand(paths, base)
     result = ScanResult(scanned=label or f"{len(paths)} file(s)")
+    if must_exist:
+        result.findings += [core.Finding(core.BLOCK, "unscannable", name, "this file cannot be found, so it cannot "
+                                         "be checked. Create it first, then publish it in a separate command, and "
+                                         "give its full path", "") for name in missing]
     skipped: list[str] = []
     for count, rel in enumerate(paths):
         if count >= MAX_FILES or deadline.expired:
@@ -340,6 +408,28 @@ def scan_files(paths: list[str], base: str, profile: core.Profile, redact, deadl
     if skipped and not result.incomplete:
         result.incomplete = "too large to scan: " + ", ".join(skipped[:5])
     return result
+
+
+def _expand(paths: list[str], base: str) -> tuple[list[str], list[str]]:
+    """(files, names that match nothing), with ~, $VARS, wildcards and folders filled in as the shell would."""
+    files, missing = [], []
+    for raw in paths:
+        name = os.path.expandvars(core.windows_path(raw) if sys.platform == "win32" else raw)
+        full = Path(name).expanduser()
+        full = full if full.is_absolute() else Path(base) / full
+        try:
+            if full.is_file():
+                files.append(str(full) if Path(name).is_absolute() else name)
+            elif full.is_dir():
+                files += [str(full / inner) for inner in _all_files(str(full))]
+            else:
+                found = [m for m in glob.glob(str(full), recursive=True) if os.path.isfile(m)]
+                files += found
+                if not found:
+                    missing.append(raw)
+        except OSError:
+            missing.append(raw)
+    return files, missing
 
 
 def _scan_archive(full: Path, shown: str, profile, redact, deadline, result, skipped) -> None:
@@ -400,11 +490,30 @@ def package_files(directory: str, tool: str, deadline: Deadline) -> tuple[list[s
                     return files, "the files cargo would publish"
         except (OSError, subprocess.SubprocessError):
             pass
+    if tool == "vsix":
+        built = sorted(str(p) for p in Path(directory).glob("*.vsix"))
+        visible = _git_visible(directory)
+        if visible:
+            return visible + built, "the project's files"
     if tool == "python":
         dist = sorted(str(p) for p in (Path(directory) / "dist").glob("*") if _ARCHIVES.search(p.name))
         if dist:
             return dist, "the built packages in dist/"
     return _all_files(directory), "every file in the folder (could not ask the tool for its list)"
+
+
+def folder_files(directory: str, skip_ignored: bool) -> tuple[list[str], str]:
+    """The files an upload of a whole folder sends. Site hosts leave out what .gitignore names; others do not."""
+    visible = _git_visible(directory) if skip_ignored else []
+    return (visible, "the files git does not ignore") if visible else (_all_files(directory), "every file in the folder")
+
+
+def _git_visible(directory: str) -> list[str]:
+    try:
+        done = git(directory, "ls-files", "-co", "--exclude-standard", "-z", timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [n for n in done.stdout.decode("utf-8", "replace").split("\0") if n] if done.returncode == 0 else []
 
 
 def _all_files(directory: str) -> list[str]:

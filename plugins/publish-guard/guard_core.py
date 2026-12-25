@@ -10,49 +10,21 @@ import base64
 import hashlib
 import hmac
 import ipaddress
+import json
 import math
 import re
 import shlex
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+
+from . import shell_split
 
 BLOCK = "block"    # never published unless the user allows that exact finding
 REVIEW = "review"  # the user is asked in Hermes's approval prompt
 UNALLOWABLE = frozenset({"incomplete", "unscannable"})  # an allow must never cover what was not looked at
 
 # ── shell parsing ────────────────────────────────────────────────────────────
-
-
-def segments(command: str) -> list[str]:
-    """Split on && || ; | & and newlines, never inside quotes (so `bash -c 'cd x && git push'` stays whole)."""
-    out, current, quote, i = [], [], "", 0
-    text = command or ""
-    while i < len(text):
-        ch = text[i]
-        if quote:
-            current.append(ch)
-            if ch == quote:
-                quote = ""
-            elif ch == "\\" and quote == '"' and i + 1 < len(text):
-                current.append(text[i + 1])
-                i += 1
-        elif ch in ("'", '"'):
-            quote = ch
-            current.append(ch)
-        elif ch == "\\" and i + 1 < len(text) and text[i + 1] == "\n":
-            i += 1  # line continuation
-        elif text.startswith(("&&", "||"), i):
-            out.append("".join(current))
-            current = []
-            i += 1
-        elif ch in (";", "|", "\n", "&"):
-            out.append("".join(current))
-            current = []
-        else:
-            current.append(ch)
-        i += 1
-    out.append("".join(current))
-    return [s.strip() for s in out if s.strip()]
 
 
 def words_of(segment: str) -> list[str]:
@@ -120,6 +92,40 @@ def strip_prefix(words: list[str]) -> tuple[list[str], dict[str, str]]:
     if out:
         out[0] = re.split(r"[\\/]", out[0])[-1].lower().removesuffix(".exe")
     return out, env
+
+
+# Tools that run another command: what follows their own options is looked at instead.
+_RUNNERS = {
+    ("uv", "run"): {"--with", "--with-editable", "--with-requirements", "--python", "-p", "--extra", "--group",
+                    "--env-file", "--directory", "--project", "--index", "--default-index", "--package"},
+    ("uv", "tool", "run"): {"--from", "--with", "--python", "-p", "--index"},
+    ("uvx",): {"--from", "--with", "--python", "-p", "--index"},
+    ("pipx", "run"): {"--spec", "--python", "--pip-args", "--with"},
+    ("poetry", "run"): set(), ("pdm", "run"): {"-p"}, ("hatch", "run"): set(), ("rye", "run"): set(),
+    ("pipenv", "run"): set(), ("conda", "run"): {"-n", "--name", "-p", "--prefix"},
+    ("npx",): {"-p", "--package", "-w", "--workspace"}, ("bunx",): {"-p", "--package"}, ("pnpx",): set(),
+    ("pnpm", "dlx"): {"--package"}, ("yarn", "dlx"): {"-p", "--package"}, ("pnpm", "exec"): set(),
+    ("yarn", "exec"): set(), ("npm", "exec"): {"-p", "--package"}, ("bundle", "exec"): set(),
+}
+
+
+def unwrap_runner(words: list[str]) -> list[str]:
+    """`uv run --with x twine upload f` -> `twine upload f`; other commands come back unchanged."""
+    for size in (3, 2, 1):
+        takes = _RUNNERS.get(tuple(w.lower() for w in words[:size])) if len(words) >= size else None
+        if takes is None:
+            continue
+        rest = list(words[size:])
+        while rest and rest[0].startswith("-"):
+            flag = rest.pop(0)
+            if flag in ("-m", "--module"):
+                return ["python", "-m"] + rest
+            if flag in takes and rest:
+                rest.pop(0)
+        if rest:
+            rest[0] = re.split(r"[\\/]", rest[0])[-1].lower().removesuffix(".exe").split("@", 1)[0] or rest[0].lower()
+        return rest
+    return words
 
 
 _SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish", "git-bash", "busybox"}
@@ -200,6 +206,21 @@ class PublishAction:
     alias: str = ""                 # git subcommand to resolve as an alias at check time
     package_tool: str = ""          # npm | cargo | python | gem | dotnet
     reason: str = ""                # for stdin / unscannable actions
+    commits_first: bool = False     # the same command line makes a commit before this push
+    pending: "PendingCommit | None" = None  # what that commit will hold, when it can be told beforehand
+    secrets_only: bool = False      # site deploys: keys and credential files matter, personal details do not
+
+
+@dataclass
+class PendingCommit:
+    """A commit made earlier in the same command line as the push: it does not exist yet when the push is checked."""
+
+    paths: list[str] = field(default_factory=list)  # from `git add`, relative to directory; "" = everything
+    tracked: bool = False           # commit -a / add -u: every changed tracked file
+    forced: bool = False            # add -f: ignored files too
+    message: str = ""
+    message_files: list[str] = field(default_factory=list)
+    directory: str = ""
 
 
 _GIT_BUILTINS = set("""
@@ -219,6 +240,7 @@ _UPLOAD_HOSTS = re.compile(r"api\.github\.com|uploads\.github\.com|gist\.github|
 
 
 def _option_values(words: list[str], *names: str) -> list[str]:
+    """Values of these options, written `-b x`, `--body x`, `--body=x`, or attached as in `-bx` and `-b=x`."""
     out = []
     for i, word in enumerate(words):
         for name in names:
@@ -226,6 +248,8 @@ def _option_values(words: list[str], *names: str) -> list[str]:
                 out.append(words[i + 1])
             elif word.startswith(name + "=") and name.startswith("--"):
                 out.append(word.split("=", 1)[1])
+            elif len(name) == 2 and name[0] == "-" and len(word) > 2 and word.startswith(name) and name != "--":
+                out.append(word[2:].removeprefix("="))
     return out
 
 
@@ -253,53 +277,185 @@ def join_path(base: str, path: str) -> str:
     return f"{base.rstrip(chr(47) + chr(92))}/{path}" if base else path
 
 
-def parse_publish_actions(command: str, _depth: int = 0, read_script=None) -> list[PublishAction]:
+_GIT_MAKES_COMMITS = {"commit", "am", "cherry-pick", "commit-tree", "fast-import"}
+# git subcommands that leave the working files and the commit's author as they are.
+_GIT_HARMLESS = {"status", "diff", "log", "show", "branch", "remote", "fetch", "rev-parse", "tag", "init", "ls-files",
+                 "describe", "blame", "push", "config", "add", "stage", "commit", "rm", "mv", "shortlog", "reflog"}
+# Commands that leave the files alone, so what is on disk now is what a later `git commit` in the line takes.
+_HARMLESS = {"cd", "pushd", "popd", "echo", "printf", "true", ":", "set", "export", "ls", "pwd", "cat", "head", "tail",
+             "grep", "test", "[", "sleep", "date", "which", "wc", "set-location", "sl", "chdir", "write-host",
+             "write-output", "fi", "done", "}"}
+
+
+@dataclass
+class _Line:
+    """What earlier commands of the same line did that later ones depend on."""
+
+    aliases: dict[str, str] = field(default_factory=dict)
+    written: dict[str, str] = field(default_factory=dict)  # files a heredoc in this line writes: path -> text
+    commits: bool = False
+    unclear: bool = False           # something ran that may change files or the commit's author
+    checkable: bool = False         # nothing unclear ran before the commit: its content can be checked now
+    pending: PendingCommit | None = None
+
+    def ready(self) -> PendingCommit | None:
+        return self.pending if self.commits and self.checkable else None
+
+
+def parse_publish_actions(command: str, _depth: int = 0, read_script=None, _line: _Line | None = None,
+                          _cwd: str = "") -> list[PublishAction]:
     """Every publishing step in a shell command, with the directory each runs in (after any `cd`).
 
-    ``read_script(path)`` returns a script's text so `./deploy.sh` and `bash x.sh` are looked into.
+    ``read_script(path)`` returns a file's text, so `./deploy.sh`, `bash x.sh`, `npm run release` and
+    `make release` are looked into.
     """
+    return _parse_segments(shell_split.split(command), _depth, read_script, _line or _Line(), _cwd)
+
+
+def _parse_segments(found: list, depth: int, read_script, line: _Line, cwd: str) -> list[PublishAction]:
     actions: list[PublishAction] = []
-    cwd = ""
-    aliases: dict[str, str] = {}
-    for segment in segments(command):
-        segment = segment.strip().strip("(){}").strip()
-        if not segment:
+    folders: list[str] = []  # the folder to go back to when a ( subshell ) ends
+    previous = None
+    for seg in found:
+        if seg.kind == "(":
+            folders.append(cwd)
             continue
-        words, env = strip_prefix(words_of(segment))
+        if seg.kind == ")":
+            cwd = folders.pop() if folders else cwd
+            continue
+        if seg.nested and depth < 6:
+            actions += _parse_segments(seg.nested, depth + 1, read_script, line, cwd)
+        if seg.outputs:
+            line.unclear = True
+            if seg.stdin is not None:
+                for target in seg.outputs:
+                    line.written[join_path(cwd, target)] = seg.stdin
+        words, env = strip_prefix(words_of(seg.text.strip("{} \t")))
+        if any(name.startswith(("GIT_AUTHOR", "GIT_COMMITTER", "GIT_CONFIG")) for name in env) or (
+                words[:1] == ["export"] and "GIT_" in seg.text):
+            line.unclear = True
+        words = unwrap_runner(words)
+        before, previous = previous, (seg, words)
         if not words:
             continue
-        inner, script = inner_command(words)
-        if (inner or script) and _depth < 4:
-            text = inner
-            if script and read_script is not None:
-                text = read_script(join_path(cwd, script))
-            if text:
-                for action in parse_publish_actions(text, _depth + 1, read_script):
-                    action.directory = join_path(cwd, action.directory) if action.directory else cwd
-                    actions.append(action)
-                continue
         head = words[0]
-        if head in ("cd", "pushd", "set-location", "sl", "chdir") and len(words) > 1:
-            cwd = join_path(cwd, words[-1])
+        nested = _handed_on(words, seg, before, cwd, read_script, line) if depth < 6 else None
+        if nested is not None:
+            line.unclear = True
+            actions += parse_publish_actions(nested, depth + 1, read_script, line, cwd)
+            continue
+        if head in ("cd", "pushd", "set-location", "sl", "chdir"):
+            target = [w for w in words[1:] if not w.startswith("-") and w.lower() != "/d"]
+            if target:
+                cwd = join_path(cwd, target[-1])
             continue
         if head == "git":
-            actions += _parse_git(words, segment, cwd, env, aliases, _depth, read_script)
+            actions += _parse_git(words, seg, cwd, env, line, depth, read_script)
             continue
         if head == "gh":
-            actions += _parse_gh(words, segment, cwd)
+            line.unclear = True  # gh pr checkout, gh release download ...
+            actions += _parse_gh(words, seg, cwd)
             continue
+        if head not in _HARMLESS:
+            line.unclear = True
         if head in ("curl", "wget", "http", "https", "invoke-restmethod", "irm", "invoke-webrequest", "iwr"):
-            action = _parse_http(words, segment, cwd)
-            if action:
-                actions.append(action)
-            continue
-        action = _parse_package(words, segment, cwd)
+            action = _parse_http(words, seg, cwd)
+        else:
+            action = _parse_package(words, seg.text, cwd) or _parse_deploy(words, seg.text, cwd)
         if action:
             actions.append(action)
     return actions
 
 
-def _parse_git(words, segment, cwd, env, aliases, depth, read_script) -> list[PublishAction]:
+def _handed_on(words: list[str], seg, before, cwd: str, read_script, line: _Line) -> str | None:
+    """Text this command runs as commands: another shell's, a script's, an npm script's or a make target's."""
+    def read(path: str) -> str | None:
+        full = join_path(cwd, path)
+        if full in line.written:
+            return line.written[full]
+        return read_script(full) if read_script is not None else None
+
+    head = words[0]
+    inner, script = inner_command(words)
+    if inner:
+        return inner
+    if script:
+        return read(script)
+    if head in _SHELLS | _POWERSHELLS:
+        if seg.stdin is not None:
+            return seg.stdin  # bash <<EOF
+        if before and before[0].piped and before[1][:1] and before[1][0] in ("echo", "printf", "write-output"):
+            return "\n".join(before[1][1:])  # echo "git push" | bash
+        if before and before[0].piped and before[1][:1] == ["cat"] and len(before[1]) == 2:
+            return read(before[1][1])
+    if head in ("source", ".", "&") and len(words) > 1:
+        return read(words[1])
+    if head in ("npm", "pnpm", "yarn", "bun"):
+        return _package_script(words, read)
+    if head in ("make", "gmake", "just"):
+        return _make_recipe(words, read)
+    return None
+
+
+def _package_script(words: list[str], read) -> str | None:
+    plain = [w for w in words[1:] if not w.startswith("-")]
+    if plain[:1] in (["run"], ["run-script"]):
+        plain = plain[1:]
+    elif words[0] == "npm" and plain[:1] not in (["start"], ["test"]):
+        return None
+    if not plain:
+        return None
+    try:
+        scripts = json.loads(read("package.json") or "{}").get("scripts") or {}
+    except (ValueError, AttributeError):
+        return None
+    steps = [scripts.get(name) for name in (f"pre{plain[0]}", plain[0], f"post{plain[0]}")]
+    return "\n".join(str(step) for step in steps if step) or None
+
+
+def _make_recipe(words: list[str], read) -> str | None:
+    files = ("justfile", "Justfile") if words[0] == "just" else ("GNUmakefile", "makefile", "Makefile")
+    named = _option_values(words, "-f", "--file", "--makefile", "--justfile")
+    text = next((t for t in (read(name) for name in (named or files)) if t), None)
+    if not text:
+        return None
+    rules: dict[str, tuple[list[str], list[str]]] = {}
+    current = None
+    for row in text.splitlines():
+        rule = re.match(r"^([\w./-]+)[^:=]*:(?!=)\s*([^#]*)", row)
+        if row[:1] in ("\t", " ") and current is not None:
+            current.append(row.strip().lstrip("@-+"))
+        elif rule:
+            current = []
+            rules.setdefault(rule.group(1), (rule.group(2).split(), current))
+    wanted = [w for w in _positional(words[1:], {"-f", "--file", "--makefile", "--justfile", "-C", "-j"}) if "=" not in w]
+    todo, done, out = wanted or list(rules)[:1], set(), []
+    while todo:
+        name = todo.pop()
+        if name in rules and name not in done:
+            done.add(name)
+            todo += rules[name][0]
+            out += rules[name][1]
+    return "\n".join(out) or None
+
+
+def _stdin_text(seg) -> str | None:
+    """What a heredoc feeds the command, when it can be read from the command itself."""
+    return seg.stdin if seg.stdin is not None and not seg.stdin_expands else None
+
+
+def _nested_text(seg) -> str:
+    """Text inside $( ): the usual `-m "$(cat <<'EOF' ... EOF)"` commit message or release note."""
+    out, todo = [], list(seg.nested)
+    while todo:
+        item = todo.pop()
+        out += [t for t in (item.text, item.stdin) if t]
+        todo += item.nested
+    return "\n".join(out)
+
+
+def _parse_git(words, seg, cwd, env, line, depth, read_script) -> list[PublishAction]:
+    segment, aliases = seg.text, line.aliases
     rest, directory, git_dir = words[1:], cwd, env.get("GIT_DIR", "")
     if env.get("GIT_WORK_TREE"):
         directory = join_path(cwd, env["GIT_WORK_TREE"])
@@ -328,11 +484,19 @@ def _parse_git(words, segment, cwd, env, aliases, depth, read_script) -> list[Pu
     if sub in aliases and depth < 4:
         target = aliases[sub]
         text = target[1:] if target.startswith("!") else "git " + target + " " + " ".join(rest[1:])
-        found = parse_publish_actions(text, depth + 1, read_script)
+        found = parse_publish_actions(text, depth + 1, read_script, line, directory)
         for action in found:
-            action.directory = action.directory or directory
             action.git_dir = action.git_dir or git_dir
         return found
+    if sub not in _GIT_HARMLESS and not (sub in ("checkout", "switch") and {"-b", "-c", "-B", "-C"} & set(rest)) \
+            or sub == "config" and any(w.lower().startswith(("user.", "author.", "committer.")) for w in rest):
+        line.unclear = True
+    if sub in ("add", "stage"):
+        _note_add(line, rest[1:], directory)
+        return []
+    if sub in _GIT_MAKES_COMMITS:
+        _note_commit(line, sub, rest[1:], seg, directory)
+        return []
     if sub == "push":
         args = rest[1:]
         dry = False
@@ -362,10 +526,11 @@ def _parse_git(words, segment, cwd, env, aliases, depth, read_script) -> list[Pu
         tags = any(w in args for w in ("--tags", "--follow-tags", "--mirror")) or any(
             r.startswith(("refs/tags/", "+refs/tags/")) for r in refspecs)
         return [PublishAction("git-push", segment, directory, pushes_history=True, remote=remote,
-                              refspecs=refspecs, full_history=full, with_tags=tags, git_dir=git_dir)]
+                              refspecs=refspecs, full_history=full, with_tags=tags, git_dir=git_dir,
+                              commits_first=line.commits, pending=line.ready())]
     if sub in ("send-pack", "http-push") or rest[:2] in (["lfs", "push"], ["subtree", "push"]):
         return [PublishAction("git-push", segment, directory, pushes_history=True, full_history=True,
-                              git_dir=git_dir, with_tags=True)]
+                              git_dir=git_dir, with_tags=True, commits_first=line.commits)]
     if sub == "submodule" and "foreach" in rest:
         inner = " ".join(rest[rest.index("foreach") + 1:])
         if parse_publish_actions(inner.lstrip("-").strip(), depth + 1, read_script) or re.search(r"\bpush\b", inner):
@@ -375,132 +540,307 @@ def _parse_git(words, segment, cwd, env, aliases, depth, read_script) -> list[Pu
         return []
     if sub not in _GIT_BUILTINS:
         return [PublishAction("git-alias", segment, directory, alias=sub, git_dir=git_dir,
-                              refspecs=rest[1:])]
+                              refspecs=rest[1:], commits_first=line.commits,
+                              pending=line.ready())]
     return []
 
 
-def _parse_gh(words, segment, cwd) -> list[PublishAction]:
-    sub = [w.lower() for w in words[1:3]]
-    rest = words[3:]
-    if sub == ["repo", "create"]:
+def _note_add(line: _Line, args: list[str], directory: str) -> None:
+    pending = line.pending = line.pending or PendingCommit(directory=directory)
+    if pending.directory != directory:
+        line.unclear = True
+    flags = [w for w in args if w.startswith("-") and w != "--"]
+    paths = [w for w in args if not w.startswith("-")]
+    pending.forced |= any(w in ("-f", "--force") for w in flags)
+    if any(w in ("-u", "--update") for w in flags):
+        pending.tracked = True
+    elif any(w.startswith("--pathspec-from-file") or w in ("-p", "--patch", "-i", "-e") for w in flags):
+        line.unclear = True
+    elif any(w in ("-A", "--all", "--no-ignore-removal") for w in flags) and not paths:
+        pending.paths.append("")
+    pending.paths += paths
+
+
+def _note_commit(line: _Line, sub: str, args: list[str], seg, directory: str) -> None:
+    if sub != "commit" or line.commits:
+        line.commits, line.checkable = True, False  # one ordinary commit can be checked beforehand; anything else cannot
+        return
+    line.commits = True
+    if line.pending is None:
+        line.pending = PendingCommit(directory=directory)
+    pending = line.pending
+    if pending.directory != directory:
+        line.unclear = True
+    pending.message = "\n".join(_option_values(args, "--message") + _short_values(args, "m")) + "\n" + _nested_text(seg)
+    for path in _option_values(args, "-F", "--file"):
+        if path == "-" and _stdin_text(seg) is not None:
+            pending.message += "\n" + seg.stdin
+        elif path == "-":
+            line.unclear = True
+        else:
+            pending.message_files.append(path)
+    pending.tracked |= any(w == "--all" or re.match(r"^-[a-zA-Z]*a", w) for w in args)
+    if any(w in ("-p", "--patch", "--interactive", "-C", "-c") or w.startswith(("--reuse", "--reedit", "--author"))
+           for w in args):
+        line.unclear = True
+    pending.paths += _positional(args, {"-m", "--message", "-F", "--file", "--author", "--date", "-t", "--template",
+                                        "--trailer", "--cleanup", "--fixup", "--squash", "-am", "-sm", "-asm"})
+    line.checkable = not line.unclear
+
+
+def _short_values(args: list[str], letter: str) -> list[str]:
+    """Values of a short option that may end a cluster: `-m x`, `-am x`, `-mx`."""
+    out = []
+    for i, word in enumerate(args):
+        match = re.match(rf"^-[a-zA-Z]*?{letter}(.*)$", word, re.DOTALL)
+        if match and not word.startswith("--"):
+            if match.group(1):
+                out.append(match.group(1))
+            elif i + 1 < len(args):
+                out.append(args[i + 1])
+    return out
+
+
+def _parse_gh(words, seg, cwd) -> list[PublishAction]:
+    segment = seg.text
+    words = _without_repo_option(words)
+    sub = [w.lower() for w in words[1:3]] + ["", ""]
+    group, verb, rest = sub[0], sub[1], words[3:]
+    if (group, verb) == ("repo", "create"):
         source = _option_values(words, "--source", "-s")
         public = "--public" in words
         directory = join_path(cwd, source[0]) if source else cwd
+        text = " ".join(_option_values(words, "--description", "-d"))
         if source and ("--push" in words or public):
-            return [PublishAction("gh-repo-create", segment, directory, public=public,
+            return [PublishAction("gh-repo-create", segment, directory, public=public, text=text,
                                   pushes_history=True, full_history=True, with_tags=True)]
-        return [PublishAction("gh-repo-create", segment, directory, public=public)]
-    if sub == ["repo", "edit"] and any(v.lower() == "public" for v in _option_values(words, "--visibility")):
-        return [PublishAction("gh-visibility", segment, cwd, public=True, pushes_history=True, full_history=True,
-                              with_tags=True)]
-    if sub[0] == "release" and sub[1:] and sub[1] in ("create", "upload", "edit"):
-        value_opts = {"--notes", "-n", "--title", "-t", "--notes-file", "-F", "--target", "--repo", "-R",
-                      "--discussion-category", "--notes-start-tag", "--fail-on-no-commits", "--clobber"}
+        return [PublishAction("gh-repo-create", segment, directory, public=public, text=text)]
+    if (group, verb) == ("repo", "edit"):
+        if any(v.lower() == "public" for v in _option_values(words, "--visibility")):
+            return [PublishAction("gh-visibility", segment, cwd, public=True, pushes_history=True, full_history=True,
+                                  with_tags=True)]
+        text = " ".join(_option_values(words, "--description", "-d"))
+        return [PublishAction("files", segment, cwd, text=text)] if text else []
+    if group == "release" and verb in ("create", "upload", "edit"):
+        value_opts = {"--notes", "-n", "--title", "-t", "--notes-file", "-F", "--target",
+                      "--discussion-category", "--notes-start-tag", "--tag"}
         files = [f.split("#", 1)[0] for f in _positional(rest, value_opts)][1:]
         text = " ".join(_option_values(words, "--notes", "-n", "--title", "-t"))
-        action = PublishAction("files", segment, cwd, files=files, text=text)
-        return _with_body_files(action, _option_values(words, "--notes-file", "-F"))
-    if sub[0] == "gist" and sub[1:] and sub[1] in ("create", "edit", "new"):
-        files = _positional(rest, {"--desc", "-d", "--filename", "-f"})
+        return _with_body_files(PublishAction("files", segment, cwd, files=files, text=text),
+                                _option_values(words, "--notes-file", "-F"), seg)
+    if group == "gist" and verb in ("create", "edit", "new"):
+        files = _positional(rest, {"--desc", "-d", "--filename", "-f", "--remove", "-r", "--add", "-a"}
+                            if verb == "edit" else {"--desc", "-d", "--filename", "-f"})
+        if verb == "edit":
+            files = files[1:] + _option_values(words, "--add", "-a")  # the first word is the gist's id
+            if not files:
+                return []
         public = "--public" in words or "-p" in words
+        action = PublishAction("files", segment, cwd, files=[f for f in files if f != "-"], public=public,
+                               text=" ".join(_option_values(words, "--desc", "-d")))
         if not files or "-" in files:
-            return [PublishAction("stdin", segment, cwd, public=public, reason="the gist content comes from a pipe "
-                                  "or stdin, which publish-guard cannot see; save it to a file and pass the file")]
-        return [PublishAction("files", segment, cwd, files=files, public=public,
-                              text=" ".join(_option_values(words, "--desc", "-d")))]
-    if sub[0] in ("issue", "pr") and sub[1:] and sub[1] in ("create", "comment", "edit", "review", "new"):
-        text = " ".join(_option_values(words, "--body", "-b", "--title", "-t"))
-        action = PublishAction("files", segment, cwd, text=text)
-        return _with_body_files(action, _option_values(words, "--body-file", "-F"))
-    if sub[0] == "api":
+            stdin = _stdin_text(seg)
+            if stdin is None:
+                return [PublishAction("stdin", segment, cwd, public=public, reason="the gist content comes from a "
+                                      "pipe or stdin, which publish-guard cannot see; save it to a file and pass "
+                                      "the file")]
+            action.text += "\n" + stdin
+        return [action]
+    if group in ("issue", "pr") and verb in ("create", "comment", "edit", "review", "new", "close", "reopen", "merge"):
+        names = ("--comment", "-c") if verb in ("close", "reopen") else ("--body", "-b", "--title", "-t", "--subject")
+        text = " ".join(_option_values(words, *names))
+        if verb == "review":  # -c is a flag here
+            text = " ".join(_option_values(words, "--body", "-b"))
+        return _with_body_files(PublishAction("files", segment, cwd, text=text),
+                                _option_values(words, "--body-file", "-F"), seg)
+    if group == "api":
         methods = [m.upper() for m in _option_values(words, "-X", "--method")]
         fields_raw = _option_values(words, "-f", "--raw-field")
         fields = _option_values(words, "-F", "--field")
         inputs = _option_values(words, "--input")
         if not (fields_raw or fields or inputs or any(m in ("POST", "PUT", "PATCH") for m in methods)):
             return []
-        files = [v.split("=", 1)[-1][1:] for v in fields if v.split("=", 1)[-1].startswith("@")]
+        files = [v.split("=", 1)[-1][1:] for v in fields if v.split("=", 1)[-1].startswith("@")] + inputs
         text = " ".join([v.split("=", 1)[-1] for v in fields_raw]
                         + [v.split("=", 1)[-1] for v in fields if not v.split("=", 1)[-1].startswith("@")])
-        if "-" in files or "-" in inputs:
-            return [PublishAction("stdin", segment, cwd, reason="`gh api` reads content from stdin, which "
-                                  "publish-guard cannot see; pass a file instead")]
-        return [PublishAction("files", segment, cwd, files=files + inputs, text=text)]
+        action = PublishAction("files", segment, cwd, files=[f for f in files if f != "-"], text=text)
+        if "-" in files:
+            if _stdin_text(seg) is None:
+                return [PublishAction("stdin", segment, cwd, reason="`gh api` reads content from stdin, which "
+                                      "publish-guard cannot see; pass a file instead")]
+            action.text += "\n" + seg.stdin
+        return _with_nested(action, seg)
     return []
 
 
-def _with_body_files(action: PublishAction, body_files: list[str]) -> list[PublishAction]:
-    for path in body_files:
-        if path == "-":
-            return [PublishAction("stdin", action.command, action.directory, reason="the text comes from stdin, "
-                                  "which publish-guard cannot see; write it to a file and pass the file")]
-        action.files.append(path)
+def _without_repo_option(words: list[str]) -> list[str]:
+    """`gh pr -R o/r create` and `gh pr create -R o/r` are the same command."""
+    out, skip = [], False
+    for word in words:
+        if skip:
+            skip = False
+        elif word in ("-R", "--repo"):
+            skip = True
+        elif not word.startswith("--repo=") and not re.match(r"^-R.", word):
+            out.append(word)
+    return out
+
+
+def _with_nested(action: PublishAction, seg) -> list[PublishAction]:
+    """`--body "$(cat notes.md)"`: the text or the file it comes from is part of what is sent."""
+    if "$()" in action.text:
+        action.text += "\n" + _nested_text(seg)
+        todo = list(seg.nested)
+        while todo:
+            item = todo.pop()
+            todo += item.nested
+            words = words_of(item.text)
+            if words[:1] in (["cat"], ["head"], ["tail"], ["type"], ["get-content"]):
+                action.files += [w for w in words[1:] if not w.startswith("-") and not w.isdigit()]
     return [action]
 
 
-def _parse_http(words, segment, cwd) -> PublishAction | None:
+def _with_body_files(action: PublishAction, body_files: list[str], seg) -> list[PublishAction]:
+    for path in body_files:
+        if path != "-":
+            action.files.append(path)
+        elif _stdin_text(seg) is not None:
+            action.text += "\n" + seg.stdin
+        else:
+            return [PublishAction("stdin", action.command, action.directory, reason="the text comes from stdin, "
+                                  "which publish-guard cannot see; write it to a file and pass the file")]
+    return _with_nested(action, seg)
+
+
+_CURL_TAKES = "AbcCdDeEFhHKmoPQrtTuUwxXyYz"  # curl's short options that take a value
+
+
+def _split_curl_clusters(words: list[str]) -> list[str]:
+    """`-sSd@x` -> `-s -S -d @x`, `-XPOST` -> `-X POST`."""
+    out = words[:1]
+    for word in words[1:]:
+        if not re.match(r"^-[a-zA-Z#]", word) or len(word) == 2:
+            out.append(word)
+            continue
+        for i, letter in enumerate(word[1:], start=1):
+            out.append("-" + letter)
+            if letter in _CURL_TAKES:
+                if word[i + 1:]:
+                    out.append(word[i + 1:])
+                break
+    return out
+
+
+def _parse_http(words, seg, cwd) -> PublishAction | None:
     if not any(_UPLOAD_HOSTS.search(w) for w in words):
         return None
-    data_opts = ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--json", "-F", "--form",
-                 "-T", "--upload-file", "--post-data", "--body-data", "--post-file", "--body-file",
-                 "-body", "-infile")
-    lower = [w.lower() if w.startswith("-") and len(w) > 2 and w[1] != "-" and w[1].isalpha() and w[2:].isalpha()
-             and w.lower() in ("-body", "-infile") else w for w in words]
-    values = _option_values(lower, *data_opts)
-    if not values:
+    segment = seg.text
+    if words[0] == "curl":
+        words = _split_curl_clusters(words)
+        body = ("-d", "--data", "--data-ascii", "--data-raw", "--data-binary", "--data-urlencode", "--json", "-F",
+                "--form", "--form-string")
+        upload = ("-T", "--upload-file")
+    elif words[0] in ("wget", "http", "https"):
+        body, upload = ("--post-data", "--body-data", "--raw"), ("--post-file", "--body-file")
+    else:
+        words = [w.lower() if re.match(r"^-[A-Za-z]+$", w) else w for w in words]
+        body, upload = ("-body", "-form"), ("-infile",)
+    values, files = _option_values(words, *body), _option_values(words, *upload)
+    if words[0] in ("http", "https"):  # httpie: key=value, key:=json, key@file, key=@file
+        for word in words[1:]:
+            item = re.match(r"^[\w.\[\]-]+(:?=@?|@)(.*)$", word, re.DOTALL)
+            if item and "@" in item.group(1):
+                files.append(item.group(2))
+            elif item:
+                values.append(item.group(2))
+    if not values and not files:
         return None
-    files, texts = [], []
+    texts = []
     for value in values:
-        payload = value.split("=", 1)[-1] if value.startswith(("-F", "--form")) else value
-        for part in [payload] + ([value.split("=", 1)[1]] if "=@" in value else []):
-            if part.startswith("@"):
-                files.append(part[1:].split(";", 1)[0])
-                break
+        # @file, name=@file, name@file (--data-urlencode) and name=<file send a file; the rest is text.
+        source = re.match(r"^(?:[\w.\[\]-]*=?)[@<](.+)$", value, re.DOTALL)
+        if source and "\n" not in value:
+            files.append(source.group(1).split(";", 1)[0].strip('"'))
         else:
             texts.append(value)
-    if any(f in ("-", "") for f in files) or "-" in values:
-        return PublishAction("stdin", segment, cwd, reason="the upload reads stdin, which publish-guard cannot "
-                             "see; save the content to a file and pass the file")
-    for opt in ("-T", "--upload-file", "--post-file", "--body-file"):
-        files += [v for v in _option_values(words, opt) if v not in files and not v.startswith("@")]
-    return PublishAction("files", segment, cwd, files=files, text=" ".join(texts))
+    action = PublishAction("files", segment, cwd, files=[f for f in files if f not in ("-", ".", "")],
+                           text="\n".join(texts))
+    if len(action.files) != len(files):
+        if _stdin_text(seg) is None:
+            return PublishAction("stdin", segment, cwd, reason="the upload reads stdin, which publish-guard cannot "
+                                 "see; save the content to a file and pass the file")
+        action.text += "\n" + seg.stdin
+    return _with_nested(action, seg)[0]
 
 
 def _parse_package(words, segment, cwd) -> PublishAction | None:
-    head, rest = words[0], [w for w in words[1:]]
-    plain = [w.lower() for w in rest if not w.startswith("-") and not w.startswith("+")]
-    if head in ("python", "python3", "py", "pipx", "uvx", "uv") and len(rest) >= 1:
-        if rest[0] == "-m" and len(rest) > 1:
-            return _parse_package([rest[1]] + rest[2:], segment, cwd)
-        if head in ("pipx", "uvx") or (head == "uv" and rest and rest[0] in ("tool", "run")):
-            return _parse_package([w for w in rest if w not in ("run", "tool")][:1] + rest[1:], segment, cwd) \
-                if rest else None
+    head, rest = words[0], words[1:]
+    if head in ("python", "python3", "py") and "-m" in rest and rest.index("-m") + 1 < len(rest):
+        rest = rest[rest.index("-m") + 1:]
+        return _parse_package([rest[0].lower()] + rest[1:], segment, cwd)
+    plain = [w.lower() for w in rest if not w.startswith(("-", "+"))]
     if "--dry-run" in rest or "--dryrun" in rest:
         return None
+
+    def package(tool: str, files: list[str] | None = None) -> PublishAction:
+        return PublishAction("package", segment, cwd, public=True, package_tool=tool, files=files or [])
+
     if head in ("npm", "pnpm", "yarn", "bun") and "publish" in plain:
-        return PublishAction("package", segment, cwd, public=True, package_tool="npm")
-    if head in ("npx", "pnpx", "bunx") or (head in ("pnpm", "yarn") and plain[:1] in (["dlx"], ["exec"])):
-        joined = " ".join(plain)
-        if re.search(r"\b(changeset|changesets/cli)\b.*\bpublish\b|\blerna\b.*\bpublish\b|semantic-release|\bnp\b",
-                     joined):
-            return PublishAction("package", segment, cwd, public=True, package_tool="npm")
-    if head in ("lerna", "changeset", "semantic-release", "np") and ("publish" in plain or head in
-                                                                    ("semantic-release", "np")):
-        return PublishAction("package", segment, cwd, public=True, package_tool="npm")
+        return package("npm")
+    if head in ("lerna", "changeset", "@changesets/cli", "changesets") and "publish" in plain:
+        return package("npm")
+    if head in ("semantic-release", "np", "release-it"):
+        return package("npm")
     if head == "cargo" and "publish" in plain:
-        return PublishAction("package", segment, cwd, public=True, package_tool="cargo")
+        return package("cargo")
     if head == "twine" and "upload" in plain:
-        files = [w for w in rest if not w.startswith("-") and w != "upload"]
-        return PublishAction("package", segment, cwd, public=True, package_tool="python", files=files)
+        options = {"-r", "--repository", "--repository-url", "-u", "--username", "-p", "--password", "-c", "--comment",
+                   "-i", "--identity", "--sign-with", "--config-file", "--cert", "--client-cert"}
+        return package("python", [w for w in _positional(rest, options) if w.lower() != "upload"])
     if head in ("poetry", "flit", "hatch", "uv", "pdm", "maturin") and "publish" in plain:
-        return PublishAction("package", segment, cwd, public=True, package_tool="python")
+        return package("python")
     if head == "gem" and "push" in plain:
-        return PublishAction("package", segment, cwd, public=True, package_tool="gem",
-                             files=[w for w in rest if w.endswith(".gem")])
+        return package("gem", [w for w in rest if w.endswith(".gem")])
     if head in ("dotnet", "nuget") and "push" in plain:
-        return PublishAction("package", segment, cwd, public=True, package_tool="dotnet",
-                             files=[w for w in rest if w.endswith((".nupkg", ".snupkg"))])
+        return package("dotnet", [w for w in rest if w.endswith((".nupkg", ".snupkg"))])
+    if head in ("vsce", "@vscode/vsce", "ovsx") and "publish" in plain:
+        return package("vsix", _option_values(rest, "-i", "--packagePath")
+                       + [w for w in rest if w.endswith(".vsix")])
+    if head in ("hf", "huggingface-cli") and plain[:1] in (["upload"], ["upload-large-folder"]):
+        options = {"--repo-type", "--revision", "--include", "--exclude", "--delete", "--commit-message",
+                   "--commit-description", "--token", "--every", "--num-workers"}
+        paths = _positional(rest, options)[2:3] or ["."]
+        return PublishAction("package", segment, cwd, public="--private" not in rest, package_tool="folder", files=paths,
+                             text=" ".join(_option_values(rest, "--commit-message", "--commit-description")))
     return None
+
+
+def _parse_deploy(words, segment, cwd) -> PublishAction | None:
+    """Commands that upload a folder to a web host. Only keys and credential files are looked for in it."""
+    head, rest = words[0], words[1:]
+    folder = None
+    if head == "vercel":
+        plain = _positional(rest, {"-t", "--token", "-S", "--scope", "-A", "--local-config", "-Q", "--global-config",
+                                   "-e", "--env", "-b", "--build-env", "-m", "--meta", "--regions", "--target"})
+        if plain[:1] == ["deploy"] or not plain or re.search(r"[./\\]", plain[0]):
+            folder = next((w for w in plain if w != "deploy"), "")
+        if any(w in rest for w in ("--version", "--help", "-h", "-v", "--prebuilt")):
+            folder = ".vercel/output" if "--prebuilt" in rest else None
+    elif head in ("netlify", "ntl") and rest[:1] == ["deploy"]:
+        folder = (_option_values(rest, "--dir", "-d") or [""])[0]
+    elif head == "wrangler" and rest[:1] and rest[0] in ("deploy", "publish", "pages") and "--dry-run" not in rest:
+        if rest[0] != "pages" or rest[1:2] in (["deploy"], ["publish"]):
+            folder = (_positional(rest[2:], {"--project-name", "--branch", "--commit-message"}) or [""])[0] \
+                if rest[0] == "pages" else ""
+    elif head == "firebase" and rest[:1] == ["deploy"]:
+        folder = ""
+    elif head == "surge":
+        folder = (_positional(rest, {"-d", "--domain", "-p", "--project"}) or [""])[0]
+    elif head == "gh-pages":
+        folder = (_option_values(rest, "-d", "--dist") or [""])[0]
+    if folder is None:
+        return None
+    return PublishAction("package", segment, cwd, package_tool="folder", files=[folder or "."], secrets_only=True)
 
 
 # ── what counts as a finding ─────────────────────────────────────────────────
@@ -782,4 +1122,6 @@ def windows_path(path: str) -> str:
     match = re.match(r"^/(?:mnt/)?([a-zA-Z])(/|$)(.*)$", path or "")
     if match and not Path("/" + match.group(1)).exists():
         return f"{match.group(1).upper()}:/{match.group(3)}"
+    if re.match(r"^/tmp(/|$)", path or ""):
+        return tempfile.gettempdir().replace("\\", "/") + path[4:]  # Git Bash mounts the user's temp folder there
     return path

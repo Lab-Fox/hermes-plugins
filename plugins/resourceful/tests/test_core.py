@@ -110,6 +110,32 @@ class HinterTest(unittest.TestCase):
         self.assertNotIn("tool_search", core.TurnHinter().hint("s", message, self.index, BARE))
 
 
+class OptionsTest(unittest.TestCase):
+    MESSAGE = "how do I debug this docker compose network error: https://example.com"
+
+    def hint(self, **options):
+        return core.TurnHinter().hint("s", self.MESSAGE, core.Index(SKILLS), FULL, core.Options(**options)) or ""
+
+    def test_each_kind_can_be_switched_off(self):
+        both = self.hint()
+        self.assertIn("docker-compose-debugging", both)
+        self.assertIn("Outside information", both)
+        self.assertNotIn("docker-compose-debugging", self.hint(suggest=False))
+        self.assertIn("Outside information", self.hint(suggest=False))
+        self.assertNotIn("Outside information", self.hint(search=False))
+        self.assertEqual(self.hint(suggest=False, search=False), "")
+
+    def test_names_can_be_left_out(self):
+        self.assertNotIn("docker-compose-debugging", self.hint(never=frozenset({"docker-compose-debugging"})))
+
+    def test_search_phrase_carries_no_key_or_email(self):
+        phrase = core.search_phrase("AuthError: key " + "Zk39fjQ2mv81" + "LxP0aa77Bq was refused for me.name@mail.example")
+        self.assertIn("AuthError", phrase)
+        self.assertNotIn("Zk39", phrase)
+        self.assertNotIn("@", phrase)
+        self.assertIn("ERR_MODULE_NOT_FOUND", core.search_phrase("Error [ERR_MODULE_NOT_FOUND]: Cannot find package"))
+
+
 class RulesTest(unittest.TestCase):
     def test_rules_fit_the_section_budget(self):
         many = [core.Item("tool", f"mcp_tool_{i}", "x" * 300) for i in range(40)]

@@ -1,7 +1,7 @@
 name: accounts
 label: Accounts
 kind: standalone
-version: 2.1.0
+version: 2.2.0
 author: Fox
 description: >
   Save several API keys per provider and switch between them without a

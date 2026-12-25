@@ -6,6 +6,7 @@ the test's own Hermes home.
 
 from __future__ import annotations
 
+import os
 import unittest
 
 from _support import StoreCase
@@ -158,25 +159,50 @@ class CatalogCase(StoreCase):
         self.assertFalse(models.refresh_catalog())
 
 
-class ContextOverrideCase(StoreCase):
-    def test_custom_context_is_written_to_hermes_model_overrides_and_cleared_on_auto(self):
+class RealHermesCase(StoreCase):
+    """Against Hermes's own config writer and session store in the test's home: fakes hid two bugs here."""
+
+    def setUp(self):
+        super().setUp()
         try:
             import hermes_cli.config as config
         except Exception:
             self.skipTest("Hermes is not importable")
-        store: dict = {"model_overrides": {"nanogpt": {"other/model": {"supports_tools": True}}}}
-        self.patch(config, "load_config", lambda: __import__("copy").deepcopy(store))
+        self.config = config
+        old = os.environ.get("HERMES_HOME")
+        self.addCleanup(lambda: os.environ.update(HERMES_HOME=old) if old else os.environ.pop("HERMES_HOME", None))
+        os.environ["HERMES_HOME"] = str(self.home)
+        self.path = config.get_config_path()
+        self.assertEqual(self.path.resolve().parent, self.home.resolve())  # never the real one
+        self.path.write_text("# my note\nmodel:\n  provider: nanogpt\n  default: a/b\nmodel_overrides:\n  nanogpt:\n"
+                             "    other/model:\n      supports_tools: true\n", encoding="utf-8")
 
-        def save(cfg, **kw):
-            store["model_overrides"] = cfg["model_overrides"]
-        self.patch(config, "save_config", save)
-        models.set_context_override("nanogpt", "minimax/minimax-m4", 400_000)
-        self.assertEqual(store["model_overrides"]["nanogpt"]["minimax/minimax-m4"], {"context_window": 400_000})
-        self.assertEqual(store["model_overrides"]["nanogpt"]["other/model"], {"supports_tools": True})
-        models.set_context_override("nanogpt", "minimax/minimax-m4", None)
-        self.assertNotIn("minimax/minimax-m4", store["model_overrides"]["nanogpt"])
+    def overrides(self):
+        return self.config.load_config().get("model_overrides") or {}
+
+    def test_custom_context_is_written_and_auto_really_removes_it(self):
+        models.set_context_override("nanogpt", "minimax/minimax-m4.1", 400_000)
+        self.assertEqual(self.overrides()["nanogpt"]["minimax/minimax-m4.1"], {"context_window": 400_000})
+        self.assertEqual(models.context_override("nanogpt", "minimax/minimax-m4.1"), 400_000)
+        models.set_context_override("nanogpt", "MiniMax/minimax-m4.1", None)
+        self.assertIsNone(models.context_override("nanogpt", "minimax/minimax-m4.1"))
+        self.assertEqual(self.overrides(), {"nanogpt": {"other/model": {"supports_tools": True}}})
+        text = self.path.read_text(encoding="utf-8")
+        self.assertIn("# my note", text)
+        self.assertIn("default: a/b", text)
         with self.assertRaises(models.SettingsError):
             models.set_context_override("nanogpt", "m", 500)
+
+    def test_overview_lists_every_model_with_its_own_settings(self):
+        models._settings_cache.clear()
+        models.save_settings("nanogpt", "z/one", "model", {"max_output": 5000, "sampling": {"temperature": 0.3}})
+        models.save_settings("", "", "default", {"sampling": {"top_p": 0.9}})
+        models.set_context_override("nanogpt", "z/one", 200_000)
+        models.set_context_override("groq", "a/two", 64_000)
+        self.assertEqual(models.customised(), [
+            {"provider": "groq", "model": "a/two", "context_window": 64_000},
+            {"provider": "nanogpt", "model": "z/one", "max_output": 5000, "sampling": {"temperature": 0.3},
+             "context_window": 200_000}])
 
 
 if __name__ == "__main__":

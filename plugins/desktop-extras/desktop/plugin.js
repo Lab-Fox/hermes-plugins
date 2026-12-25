@@ -18,7 +18,8 @@ const LEARN_AFTER = 2 // a word typed once may be a typo; twice is vocabulary
 function createEngine(list, learnedCounts = {}) {
   const words = list.split(' ')
   const rank = new Map(words.map((w, i) => [w, i]))
-  const learned = new Map(Object.entries(learnedCounts)) // exact spelling -> times sent
+  // exact spelling -> times sent. Versions before 2.1 could store a pasted key; those are dropped here.
+  const learned = new Map(Object.entries(learnedCounts).filter(([word]) => !looksSecret(word)))
 
   const learnedKnown = lower => {
     for (const [word, count] of learned) if (count >= LEARN_AFTER && word.toLowerCase() === lower) return true
@@ -99,6 +100,7 @@ function createEngine(list, learnedCounts = {}) {
     add,
     known,
     forget: () => learned.clear(),
+    learnedWords: () => [...learned].filter(([, count]) => count >= LEARN_AFTER).map(([word]) => word),
     learnedCounts: () => Object.fromEntries(learned),
     learnedSize: () => [...learned.values()].filter(count => count >= LEARN_AFTER).length
   }
@@ -128,14 +130,17 @@ const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'A
  *
  * `strip` is { count, selected, above }; `selected` is -1 while typing. Returns null when the key is not
  * the strip's (it reaches the message box untouched), else { selected?, accept?, dismiss?, handled }.
+ * `hermesTab`: Hermes is showing the rest of an earlier message as grey text, which Tab takes too, so a Tab
+ * while typing is left to Hermes (the words are still one Up away).
  * `handled: false` means the strip changes but the key still reaches the box (typing on from the strip).
  */
 function stripKey(strip, event) {
-  const { count, selected, above } = strip
+  const { count, selected, above, hermesTab } = strip
   if (!count || MODIFIER_KEYS.has(event.key)) return null
   const into = above ? 'ArrowUp' : 'ArrowDown'
   const back = above ? 'ArrowDown' : 'ArrowUp'
   if (event.ctrlKey || event.altKey || event.metaKey) return selected >= 0 ? { selected: -1, handled: false } : null
+  if (event.key === 'Tab' && selected < 0 && hermesTab) return null
   if (event.key === 'Tab' && !event.shiftKey) return { accept: selected >= 0 ? selected : 0, handled: true }
   if (selected < 0) {
     if (event.key === into && !event.shiftKey) return { selected: 0, handled: true }
@@ -164,6 +169,19 @@ function applyCompletion(draft, prefix, word) {
   return `${draft.slice(0, draft.length - prefix.length)}${word} `
 }
 
+const KEY_PREFIX = /^(sk|pk|rk|gsk|xai|ghp|gho|ghs|github_pat|glpat|hf|nvapi|AIza|AKIA|xox[a-z]|eyJ|npm|pypi|r8|tvly|key|token)[-_A-Za-z0-9]{8,}/
+
+/** A key, token, hash or id rather than a word: never stored, so never suggested or left in local storage. */
+function looksSecret(token) {
+  if (KEY_PREFIX.test(token) && /\d/.test(token)) return true
+  return token.split(/[-._']/).some(piece => {
+    const digits = (piece.match(/\d/g) || []).length
+    const letters = piece.length - digits
+    const turns = (piece.match(/[a-z][A-Z0-9]|[A-Z][0-9]|[0-9][A-Za-z]/g) || []).length
+    return (piece.length >= 10 && digits >= 2 && letters >= 2 && turns >= 3) || piece.length > 28
+  }) || /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(token)
+}
+
 /** Tokens worth remembering: names and terms, not paths, links, numbers or code. */
 function learnable(text) {
   const out = []
@@ -173,7 +191,7 @@ function learnable(text) {
     const token = raw.replace(/^[^A-Za-z]+|[^A-Za-z0-9]+$/g, '')
     if (token.length < 4 || token.length > 40) continue
     if (!/^[A-Za-z][A-Za-z0-9'._-]*$/.test(token)) continue // drops paths, URLs, a=b, f(x)
-    if (/^(https?|www)\b/i.test(token)) continue
+    if (/^(https?|www)\b/i.test(token) || looksSecret(token)) continue
     out.push(token)
   }
   return out
@@ -871,6 +889,11 @@ const clear = () => { state = EMPTY; if (popup) popup.style.display = 'none' }
 // apart from Session Context's keys; main.js copies the old word-suggest plugin's values into them once.
 const KEY_LEARNED = 'wordSuggest.learned'
 const KEY_BLOCK_MODE = 'wordSuggest.blockMode'
+const KEY_TAB = 'wordSuggest.tabTakes' // 'hermes' | 'word': who gets Tab when both have a suggestion
+const KEY_FIXES = 'wordSuggest.spellingFixes'
+const KEY_TAUGHT = 'wordSuggest.taught' // words added to Hermes's spell checker, so Forget can take them out
+let tabTakes = 'hermes'
+let spellingFixes = true
 
 let engine = null
 let storage = null
@@ -912,6 +935,13 @@ async function refresh() {
   show(editor)
 }
 
+/** True while Hermes shows the rest of an earlier message as grey text in this box (Tab, Right and End take it). */
+function hermesGhost(editor) {
+  const ghost = document.querySelector?.('[data-slot="composer-history-ghost"]')
+  return !!ghost && ghost.style.visibility !== 'hidden' && !!ghost.parentElement?.contains(editor)
+}
+const hermesHasTab = () => tabTakes === 'hermes' && hermesGhost(focusedEditor())
+
 /** Where the caret is on screen; the box's own corner when the caret has no rectangle yet. */
 function caretRect(editor) {
   const selection = window.getSelection()
@@ -949,7 +979,7 @@ const hintStyle = 'margin-left:7px;opacity:0.55;font-size:10px'
 /** The words, with the highlighted one marked and a hint saying which key takes it. */
 function draw() {
   const { items, selected, above } = state
-  const chosen = selected >= 0 ? selected : 0
+  const chosen = selected >= 0 ? selected : hermesHasTab() ? -1 : 0 // Tab is Hermes's: no word is marked
   const words = items.map((word, index) => {
     const item = document.createElement('span')
     item.setAttribute('data-index', String(index))
@@ -1003,7 +1033,7 @@ function follow() {
 /** One key press while the strip is up: stripKey in engine.mjs decides what each key does. */
 function onKey(event) {
   if (!visible() || !focusedEditor() || event.isComposing) return
-  const step = stripKey({ count: state.items.length, selected: state.selected, above: state.above }, event)
+  const step = stripKey({ count: state.items.length, selected: state.selected, above: state.above, hermesTab: event.key === 'Tab' && hermesHasTab() }, event)
   if (!step) return
   if (step.handled) {
     // Before Hermes sees it: Enter must not send, Up must not recall the last message, Escape must not
@@ -1062,6 +1092,8 @@ async function accept(index) {
 function Settings({ on }) {
   const [count, setCount] = useState(engine.learnedSize())
   const [mode, setMode] = useState(blockMode)
+  const [tab, setTab] = useState(tabTakes)
+  const [fixes, setFixes] = useState(spellingFixes)
   return jsxs('div', {
     className: `flex flex-col gap-4 pt-2 text-sm ${on ? '' : 'opacity-60'}`,
     children: [
@@ -1072,10 +1104,34 @@ function Settings({ on }) {
           jsx('span', { className: 'text-(--ui-text-secondary)', children: `${count} of your own words learned (kept on this PC only).` }),
           jsx(Button, {
             variant: 'outline', size: 'sm', disabled: !count,
-            onClick: () => { engine.forget(); saveLearned(); setCount(0) },
+            onClick: () => { engine.forget(); saveLearned(); untrain(); setCount(0) },
             children: 'Forget them'
           })
         ]
+      }),
+      jsxs('div', {
+        className: 'flex flex-col gap-2',
+        children: [
+          jsx('span', { children: 'When Hermes also shows an earlier message in grey, Tab takes' }),
+          jsx('div', {
+            className: 'flex flex-wrap gap-2',
+            children: [['hermes', 'The grey message'], ['word', 'The first word']].map(([name, text]) =>
+              jsx(Button, {
+                variant: name === tab ? 'default' : 'outline', size: 'sm',
+                onClick: () => { tabTakes = name; storage.set(KEY_TAB, name); setTab(name) }, children: text
+              }, name))
+          }),
+          jsx('span', {
+            className: 'text-xs text-(--ui-text-tertiary)',
+            children: 'Both stay reachable: → or End always takes the grey message, and ↑ then Enter always takes a word.'
+          })
+        ]
+      }),
+      jsx(ToggleRow, {
+        label: 'Spelling fixes on right-click',
+        description: 'Hermes has its own fixes when Windows knows the language. Turn these off if you see both.',
+        checked: fixes,
+        onChange: on => { spellingFixes = on; storage.set(KEY_FIXES, on); setFixes(on) }
       }),
       jsxs('div', {
         className: 'flex flex-col gap-2',
@@ -1107,7 +1163,7 @@ function Settings({ on }) {
 }
 
 const KEYS = [
-  ['Tab', 'take the first (highlighted) word'],
+  ['Tab', 'take the first word (or Hermes\'s grey text, when it shows some: see below)'],
   ['↑ Up', 'move into the suggestions (↓ Down when they show below the line)'],
   ['← →', 'pick another word'],
   ['Enter or Space', 'take the picked word (Enter does not send while a word is picked)'],
@@ -1131,10 +1187,35 @@ function KeyHelp() {
   })
 }
 
+/** Hermes's own spell checker learns the word too, so it stops underlining it. Older Hermes: nothing happens. */
+function train(word) {
+  void Promise.resolve(host.spellcheck?.addWord?.(word)).then(ok => {
+    if (ok) storage.set(KEY_TAUGHT, [...new Set([...taught(), word])].slice(-MAX_LEARNED))
+  }).catch(() => {})
+}
+const taught = () => { const list = storage.get(KEY_TAUGHT, []); return Array.isArray(list) ? list : [] }
+function untrain() {
+  for (const word of taught()) void Promise.resolve(host.spellcheck?.removeWord?.(word)).catch(() => {})
+  storage.set(KEY_TAUGHT, [])
+}
+
+/** 1.x and 2.0 could store a pasted key as a word sent once. Take such entries out of both storages. */
+function purgeSecrets(learned) {
+  if (Object.keys(learned).some(looksSecret)) saveLearned()
+  try {
+    const key = `${LEGACY_PREFIX}learned`
+    const old = JSON.parse(window.localStorage.getItem(key) || '{}')
+    const clean = Object.fromEntries(Object.entries(old).filter(([word]) => !looksSecret(word)))
+    if (Object.keys(clean).length !== Object.keys(old).length) window.localStorage.setItem(key, JSON.stringify(clean))
+  } catch {}
+}
+
 function init(pluginStorage) {
   storage = pluginStorage
   const savedMode = storage.get(KEY_BLOCK_MODE, 'url')
   blockMode = BLOCK_MODES.includes(savedMode) ? savedMode : 'url'
+  tabTakes = storage.get(KEY_TAB, 'hermes') === 'word' ? 'word' : 'hermes'
+  spellingFixes = storage.get(KEY_FIXES, true) !== false
   const learned = storage.get(KEY_LEARNED, {})
   // Bad saved data must cost only the learned words, never the plugin (and with it Session Context).
   const plain = learned && typeof learned === 'object' && !Array.isArray(learned) ? learned : {}
@@ -1144,6 +1225,7 @@ function init(pluginStorage) {
     console.warn('[desktop-extras] Word Suggest: learned words were unreadable and were reset', error)
     engine = createEngine(WORDS, {})
   }
+  purgeSecrets(plain)
 }
 
 function start(scope) {
@@ -1151,7 +1233,7 @@ function start(scope) {
   let timer = null
   const schedule = () => {
     if (timer) timer()
-    timer = scope.setTimeout(() => { timer = null; void refresh() }, 70)
+    timer = scope.setTimeout(() => { timer = null; void refresh() }, 70) // after Hermes painted its own suggestion
   }
   scope.addEventListener(document, 'input', schedule, true)
   scope.addEventListener(document, 'selectionchange', schedule)
@@ -1166,8 +1248,9 @@ function start(scope) {
     {
       id: 'words-learn',
       area: 'composer.middleware',
-      // Passes every message through untouched; it only counts the words you used.
-      data: { handler: draft => { try { if (engine.learn(draft.text)) saveLearned() } catch {} clear(); return draft } }
+      // Passes every message through untouched; it only counts the words you used: `userText` when another
+      // plugin added a note for the agent to `text`.
+      data: { handler: draft => { try { if (engine.learn(draft.userText ?? draft.text)) saveLearned() } catch {} clear(); return draft } }
     },
     {
       id: 'words-spelling',
@@ -1175,11 +1258,11 @@ function start(scope) {
       data: {
         items: ({ word }) => {
           if (!word) return []
-          const fixes = engine.corrections(word)
+          const fixes = spellingFixes ? engine.corrections(word) : []
           if (!fixes.length && engine.known(word)) return []
           return [
             ...fixes.map(fix => ({ label: fix, onSelect: action => action.replaceWord(fix) })),
-            { label: `Add "${word.slice(0, 40)}" to my words`, onSelect: () => { engine.add(word); saveLearned() } }
+            { label: `Add "${word.slice(0, 40)}" to my words`, onSelect: () => { engine.add(word); saveLearned(); train(word) } }
           ].slice(0, 6)
         }
       }

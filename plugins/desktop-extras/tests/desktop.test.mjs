@@ -275,3 +275,30 @@ test('plugin.js: the spelling menu offers fixes and learns words through ctx.sto
   const draft = { text: 'ask NanoGPT about NanoGPT' }
   assert.equal(ctx.contributions.get('words-learn').data.handler(draft), draft)
 })
+
+test('plugin.js: words come from what you typed, not from a note another plugin added for the agent', async () => {
+  const { ctx, local } = boot()
+  ;(await loadPlugin()).register(ctx)
+  const send = ctx.contributions.get('words-learn').data.handler
+  for (let i = 0; i < 2; i++) send({ text: 'ask NanoGPT\n[note: use Zorbletron]', userText: 'ask NanoGPT' })
+  assert.deepEqual(JSON.parse(local.getItem('hermes.plugin.desktop-extras.wordSuggest.learned')), { NanoGPT: 2 })
+})
+
+test('plugin.js: keys stored by an older version are removed from both storages', async () => {
+  const key = ['Zk39fjQ2', 'mv81LxP0'].join('')
+  const { ctx, local } = boot({
+    'hermes.plugin.desktop-extras.wordSuggest.learned': JSON.stringify({ [key]: 1, NanoGPT: 3 }),
+    'hermes.plugin.desktop-extras.wordSuggest.importedLegacy': 'true',
+    'hermes.plugin.word-suggest.learned': JSON.stringify({ [key]: 1, Qwen: 2 })
+  })
+  ;(await loadPlugin()).register(ctx)
+  assert.deepEqual(JSON.parse(local.getItem('hermes.plugin.desktop-extras.wordSuggest.learned')), { NanoGPT: 3 })
+  assert.deepEqual(JSON.parse(local.getItem('hermes.plugin.word-suggest.learned')), { Qwen: 2 })
+})
+
+test('plugin.js: spelling fixes can be turned off, and "Add to my words" stays', async () => {
+  const { ctx } = boot({ 'hermes.plugin.desktop-extras.wordSuggest.spellingFixes': 'false' })
+  ;(await loadPlugin()).register(ctx)
+  const items = ctx.contributions.get('words-spelling').data.items({ word: 'recieve' })
+  assert.deepEqual(items.map(item => item.label), ['Add "recieve" to my words'])
+})

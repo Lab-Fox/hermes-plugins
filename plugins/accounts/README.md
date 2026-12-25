@@ -104,6 +104,9 @@ disabled; turn it on under Capabilities > Plugins.
   seed. Each is Default (nothing sent) until set. Values for all models skip models that refuse a
   temperature; values set for one model are always sent.
 
+**Models you changed**, at the bottom, lists every model with settings of its own (context windows set by
+hand in `config.yaml` included), each with Open and Reset.
+
 The page opens on the current chat's model. Desktop Extras' context popover has a "Context and output
 settings…" shortcut to it. Settings apply to the next message, on every provider; they are stored in
 `plugin-data/accounts/model_settings.json`.

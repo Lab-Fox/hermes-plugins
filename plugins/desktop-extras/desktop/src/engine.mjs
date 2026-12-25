@@ -8,7 +8,8 @@ const LEARN_AFTER = 2 // a word typed once may be a typo; twice is vocabulary
 export function createEngine(list, learnedCounts = {}) {
   const words = list.split(' ')
   const rank = new Map(words.map((w, i) => [w, i]))
-  const learned = new Map(Object.entries(learnedCounts)) // exact spelling -> times sent
+  // exact spelling -> times sent. Versions before 2.1 could store a pasted key; those are dropped here.
+  const learned = new Map(Object.entries(learnedCounts).filter(([word]) => !looksSecret(word)))
 
   const learnedKnown = lower => {
     for (const [word, count] of learned) if (count >= LEARN_AFTER && word.toLowerCase() === lower) return true
@@ -89,6 +90,7 @@ export function createEngine(list, learnedCounts = {}) {
     add,
     known,
     forget: () => learned.clear(),
+    learnedWords: () => [...learned].filter(([, count]) => count >= LEARN_AFTER).map(([word]) => word),
     learnedCounts: () => Object.fromEntries(learned),
     learnedSize: () => [...learned.values()].filter(count => count >= LEARN_AFTER).length
   }
@@ -118,14 +120,17 @@ const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'A
  *
  * `strip` is { count, selected, above }; `selected` is -1 while typing. Returns null when the key is not
  * the strip's (it reaches the message box untouched), else { selected?, accept?, dismiss?, handled }.
+ * `hermesTab`: Hermes is showing the rest of an earlier message as grey text, which Tab takes too, so a Tab
+ * while typing is left to Hermes (the words are still one Up away).
  * `handled: false` means the strip changes but the key still reaches the box (typing on from the strip).
  */
 export function stripKey(strip, event) {
-  const { count, selected, above } = strip
+  const { count, selected, above, hermesTab } = strip
   if (!count || MODIFIER_KEYS.has(event.key)) return null
   const into = above ? 'ArrowUp' : 'ArrowDown'
   const back = above ? 'ArrowDown' : 'ArrowUp'
   if (event.ctrlKey || event.altKey || event.metaKey) return selected >= 0 ? { selected: -1, handled: false } : null
+  if (event.key === 'Tab' && selected < 0 && hermesTab) return null
   if (event.key === 'Tab' && !event.shiftKey) return { accept: selected >= 0 ? selected : 0, handled: true }
   if (selected < 0) {
     if (event.key === into && !event.shiftKey) return { selected: 0, handled: true }
@@ -154,6 +159,19 @@ export function applyCompletion(draft, prefix, word) {
   return `${draft.slice(0, draft.length - prefix.length)}${word} `
 }
 
+const KEY_PREFIX = /^(sk|pk|rk|gsk|xai|ghp|gho|ghs|github_pat|glpat|hf|nvapi|AIza|AKIA|xox[a-z]|eyJ|npm|pypi|r8|tvly|key|token)[-_A-Za-z0-9]{8,}/
+
+/** A key, token, hash or id rather than a word: never stored, so never suggested or left in local storage. */
+export function looksSecret(token) {
+  if (KEY_PREFIX.test(token) && /\d/.test(token)) return true
+  return token.split(/[-._']/).some(piece => {
+    const digits = (piece.match(/\d/g) || []).length
+    const letters = piece.length - digits
+    const turns = (piece.match(/[a-z][A-Z0-9]|[A-Z][0-9]|[0-9][A-Za-z]/g) || []).length
+    return (piece.length >= 10 && digits >= 2 && letters >= 2 && turns >= 3) || piece.length > 28
+  }) || /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(token)
+}
+
 /** Tokens worth remembering: names and terms, not paths, links, numbers or code. */
 export function learnable(text) {
   const out = []
@@ -163,7 +181,7 @@ export function learnable(text) {
     const token = raw.replace(/^[^A-Za-z]+|[^A-Za-z0-9]+$/g, '')
     if (token.length < 4 || token.length > 40) continue
     if (!/^[A-Za-z][A-Za-z0-9'._-]*$/.test(token)) continue // drops paths, URLs, a=b, f(x)
-    if (/^(https?|www)\b/i.test(token)) continue
+    if (/^(https?|www)\b/i.test(token) || looksSecret(token)) continue
     out.push(token)
   }
   return out

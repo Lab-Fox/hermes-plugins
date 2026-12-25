@@ -32,7 +32,8 @@ _QUIET_TOOLSETS = frozenset({"desktop_ui", "onboarding", "project", "catalog", "
 _CATALOG_TTL = 300  # seconds: new skills and plugins show up within five minutes
 
 _catalog_lock = threading.Lock()
-_catalog: dict = {"at": 0.0, "index": None, "features": core.Features(), "extra_tools": []}
+_EMPTY_CATALOG: dict = {"at": 0.0, "index": None, "features": core.Features(), "extra_tools": []}
+_catalogs: dict[str, dict] = {}  # one per Hermes profile: each has its own skills, plugins and settings
 _state_lock = threading.Lock()  # hooks for different chats, and parallel tool calls, run on different threads
 _hinter = core.TurnHinter()
 _tracker = core.StuckTracker()
@@ -45,6 +46,27 @@ def _config() -> dict:
         return load_config() or {}
     except Exception:  # noqa: BLE001
         return {}
+
+
+def _home() -> str:
+    try:
+        from hermes_constants import get_hermes_home
+
+        return str(get_hermes_home())
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _options() -> core.Options:
+    """The plugin's settings (gear icon on its card), read on every turn so a change works at once."""
+    entry = ((_config().get("plugins") or {}).get("entries") or {}).get("resourceful") or {}
+    saved = entry.get("settings") if isinstance(entry, dict) else None
+    saved = saved if isinstance(saved, dict) else {}
+    never = saved.get("never_suggest")
+    return core.Options(suggest=not _off(saved.get("suggest_installed", True)),
+                        search=not _off(saved.get("suggest_search", True)),
+                        stuck=not _off(saved.get("stuck_notes", True)),
+                        never=frozenset(str(n).strip().lower() for n in (never if isinstance(never, list) else [])))
 
 
 def _off(value) -> bool:
@@ -60,10 +82,12 @@ def _tool_is_usable(registry, entry) -> bool:
 
 
 def _load_catalog() -> dict:
-    """Skills, tools and features, rebuilt at most every few minutes."""
+    """Skills, tools and features of the current profile, rebuilt at most every few minutes."""
+    home = _home()
     with _catalog_lock:
-        if _catalog["index"] is not None and time.monotonic() - _catalog["at"] < _CATALOG_TTL:
-            return _catalog
+        known = _catalogs.get(home)
+        if known is not None and time.monotonic() - known["at"] < _CATALOG_TTL:
+            return known
     items: list[core.Item] = []
     try:
         from tools.skills_tool import find_all_skills
@@ -108,9 +132,10 @@ def _load_catalog() -> dict:
     features = core.Features(web_tools=tuple(n for n in _WEB_TOOL_ORDER if n in names),
                              tool_search=tool_search, connectors=connectors)
     index = core.Index(items + tools)
+    fresh = {"at": time.monotonic(), "index": index, "features": features, "extra_tools": extra_tools}
     with _catalog_lock:
-        _catalog.update(at=time.monotonic(), index=index, features=features, extra_tools=extra_tools)
-        return _catalog
+        _catalogs[home] = fresh
+    return fresh
 
 
 def _rules(_session_info) -> str:
@@ -124,9 +149,12 @@ def _on_turn(session_id: str = "", user_message="", **_kwargs):
         parts = user_message if isinstance(user_message, list) else []
         user_message = " ".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
     try:
+        options = _options()
+        if not (options.suggest or options.search):
+            return None
         catalog = _load_catalog()
         with _state_lock:
-            text = _hinter.hint(session_id or "", user_message, catalog["index"], catalog["features"])
+            text = _hinter.hint(session_id or "", user_message, catalog["index"], catalog["features"], options)
     except Exception as exc:  # noqa: BLE001
         logger.debug("resourceful: turn hint failed: %s", exc)
         return None
@@ -141,7 +169,9 @@ def _on_tool_result(tool_name: str = "", args=None, result="", conversation_id: 
         with _state_lock:
             nudge = _tracker.observe(conversation_id or session_id or "", tool_name or "",
                                      args if isinstance(args, dict) else {}, result, status or "",
-                                     error_message or "", _catalog["features"].web_tools)
+                                     error_message or "", _catalogs.get(_home(), _EMPTY_CATALOG)["features"].web_tools)
+        if nudge and not _options().stuck:
+            nudge = None
     except Exception as exc:  # noqa: BLE001
         logger.debug("resourceful: stuck check failed: %s", exc)
         return None

@@ -1,13 +1,13 @@
 name: publish-guard
 label: Publish Guard
 kind: standalone
-version: 1.1.0
+version: 1.2.0
 author: Fox
 description: >
   Keeps your secrets out of anything Hermes publishes. Nothing to do once it is
   on: before Hermes pushes to git, creates a GitHub repo, release or gist,
-  publishes a package or writes to GitHub/GitLab through a tool, it scans what
-  would be sent for your API keys, credential files, user-folder paths, email,
+  publishes a package, uploads to Hugging Face, deploys a site or writes to
+  GitHub/GitLab through a tool, it scans what would be sent for your API keys, credential files, user-folder paths, email,
   computer name and key labels. A finding blocks the command and says why;
   making something public asks you first. The gear icon here adds emails or
   words to watch for. To check a folder yourself, in a terminal: hermes

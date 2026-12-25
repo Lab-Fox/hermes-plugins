@@ -246,16 +246,24 @@ def context_override(provider: str, model: str) -> int | None:
         return None
 
 
-def set_context_override(provider: str, model: str, tokens: Any) -> int | None:
-    """Write (or clear, with None) ``model_overrides.<provider>.<model>.context_window`` in config.yaml."""
+def clean_context(tokens: Any) -> int | None:
     value = _clean_tokens("Context window", tokens, _MAX_CONTEXT)
     if value is not None and value < 1024:
         raise SettingsError("Context window must be at least 1,024 tokens.")
-    from hermes_cli.config import load_config, save_config
+    return value
 
-    config = load_config()
+
+def set_context_override(provider: str, model: str, tokens: Any) -> int | None:
+    """Write (or clear, with None) ``model_overrides.<provider>.<model>.context_window`` in config.yaml."""
+    value = clean_context(tokens)
+    from hermes_cli.config import read_raw_config, save_config
+
+    # The whole file as it is on disk, saved whole. A merging save cannot remove a key, so going back to
+    # Auto would keep the old number.
+    config = read_raw_config()
     overrides = config.get("model_overrides") if isinstance(config.get("model_overrides"), dict) else {}
     section = overrides.get(provider) if isinstance(overrides.get(provider), dict) else {}
+    model = next((name for name in section if str(name).lower() == model.lower()), model)
     entry = section.get(model) if isinstance(section.get(model), dict) else {}
     if value is None:
         if "context_window" not in entry:
@@ -271,8 +279,36 @@ def set_context_override(provider: str, model: str, tokens: Any) -> int | None:
         overrides[provider] = section
     else:
         overrides.pop(provider, None)
-    save_config({"model_overrides": overrides}, merge_existing=True)
+    if overrides:
+        config["model_overrides"] = overrides
+    else:
+        config.pop("model_overrides", None)
+    save_config(config)
     return value
+
+
+def customised() -> list[dict]:
+    """Every model with settings of its own (context windows set by hand in config.yaml included)."""
+    found: dict[str, dict] = {}
+
+    def entry(provider: str, model: str) -> dict:
+        return found.setdefault(model_key(provider, model).lower(), {"provider": provider, "model": model})
+
+    for key, row in load_settings().get("models", {}).items():
+        provider, _, model = key.partition("|")
+        if model and isinstance(row, dict) and row:
+            entry(provider, model).update({k: row[k] for k in ("max_output", "sampling", "nanogpt_provider") if k in row})
+    try:
+        from hermes_cli.config import load_config
+
+        overrides = load_config().get("model_overrides") or {}
+    except Exception:
+        overrides = {}
+    for provider, models in (overrides.items() if isinstance(overrides, dict) else ()):
+        for model, row in (models.items() if isinstance(models, dict) else ()):
+            if isinstance(row, dict) and isinstance(row.get("context_window"), int) and not str(model).startswith("_"):
+                entry(str(provider).lower(), str(model))["context_window"] = row["context_window"]
+    return sorted(found.values(), key=lambda r: (r["provider"], r["model"].lower()))
 
 
 # ── NanoGPT catalog ───────────────────────────────────────────────────────────

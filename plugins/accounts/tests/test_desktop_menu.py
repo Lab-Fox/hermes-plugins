@@ -218,6 +218,57 @@ class ModelSettingsPageCase(_ApiCase):
         with self.assertRaises(self.api.HTTPException):
             self.api.save_model_settings(self.api.ModelSettingsBody(
                 provider="nanogpt", model="m", values={"sampling": {"temperature": 9}}))
+    def test_a_bad_context_number_saves_nothing(self):
+        body = self.api.ModelSettingsBody(provider="nanogpt", model="minimax/minimax-m4", set_context=True,
+                                          context_window=300, values={"max_output": 90000})
+        with self.assertRaises(self.api.HTTPException):
+            self.api.save_model_settings(body)
+        self.assertEqual(self.models.saved("nanogpt", "minimax/minimax-m4")[0], {})
+
+    def test_resetting_another_model_keeps_the_page_where_it_is(self):
+        self.models.save_settings("groq", "x", "model", {"max_output": 4096})
+        page = self.api.save_model_settings(self.api.ModelSettingsBody(
+            provider="groq", model="x", set_context=True, session="s1",
+            view_provider="nanogpt", view_model="minimax/minimax-m4"))
+        self.assertEqual((page["provider"], page["model"]), ("nanogpt", "minimax/minimax-m4"))
+        self.assertEqual(page["current"]["model"], "minimax/minimax-m4")
+        self.assertNotIn("x", [row["model"] for row in page["customised"]])
+
+
+@unittest.skipIf(fastapi is None, "fastapi is not installed")
+class CurrentChatCase(unittest.TestCase):
+    """The open chat's provider and model, read from a real Hermes session store (compressed chats too)."""
+
+    def test_the_chats_provider_and_model_are_read_from_hermes(self):
+        import tempfile
+
+        try:
+            from persistence.conversation.sessions import NewSession
+            from persistence.conversation.usage import BillingRoute, TokenCounts, UsageDelta
+            from persistence_assembly import close_all_stores, open_persistence, profile_scope
+        except Exception:
+            self.skipTest("Hermes is not importable")
+        import persistence_assembly
+
+        api = _load_api()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
+            scope = profile_scope(home=Path(home))
+            store = open_persistence(scope, eager=True)
+            store.sessions.create(NewSession(session_id="chat-1", source="desktop", model="minimax/minimax-m4"))
+            store.usage.queue_usage("chat-1", UsageDelta(
+                tokens=TokenCounts(input_tokens=5), api_call_count=1,
+                route=BillingRoute(model="minimax/minimax-m4", billing_provider="nanogpt")))
+            self.assertTrue(store.usage.flush_usage())
+            original = persistence_assembly.profile_scope
+            persistence_assembly.profile_scope = lambda *a, **k: scope
+            try:
+                self.assertEqual(api._session_model("chat-1"), ("nanogpt", "minimax/minimax-m4"))
+                self.assertEqual(api._session_provider("chat-1"), "nanogpt")
+                self.assertEqual(api._session_model("no-such-chat"), ("", ""))
+                self.assertEqual(api._session_model(""), ("", ""))
+            finally:
+                persistence_assembly.profile_scope = original
+                close_all_stores()
 
 if __name__ == "__main__":
     unittest.main()

@@ -43,9 +43,15 @@ _KNOWN_WRITE_TOOLS = re.compile(
     r"create_or_update_file_contents|create_a_blob|create_a_tree|create_a_commit|create_wiki_page)$", re.IGNORECASE)
 _PUBLISH_IN_CODE = re.compile(
     r"\bgit\b[\s,\]\[(]{0,6}(push|send-pack|http-push)\b|\bgit\b.{0,80}\bpush\b|\bgh\s+(repo|release|gist|api|issue|pr)\b|"
-    r"\b(npm|pnpm|yarn|bun|cargo|twine|poetry|uv|flit|hatch|gem|dotnet|nuget)\b.{0,40}\b(publish|upload|push)\b|"
-    r"api\.github\.com|uploads\.github\.com|gitlab\.[\w.]+/api|api\.bitbucket\.org",
+    r"\b(npm|pnpm|yarn|bun|cargo|twine|poetry|uv|flit|hatch|gem|dotnet|nuget|hf|huggingface-cli)\b.{0,40}"
+    r"\b(publish|upload|push)\b|uploads\.github\.com|\.(upload_file|upload_folder|upload_large_folder|push_to_hub)\(",
     re.IGNORECASE | re.DOTALL)
+# Code hosts' APIs: reading from them in code is fine, sending to them has to go where it can be checked.
+_API_HOST = re.compile(r"api\.github\.com|gitlab\.[\w.]+/api|api\.bitbucket\.org", re.IGNORECASE)
+_API_WRITE = re.compile(
+    r"\.(post|put|patch|delete|(?-i:request))\s*\(|[\"'](POST|PUT|PATCH|DELETE)[\"']|[(,]\s*(data|json|files|content|method)\s*=|"
+    r"Request\(\s*[^,()]+,\s*(?!headers\b|origin_req_host\b|unverifiable\b)\w|\b(curl|wget|Invoke-)|"
+    r"\bsocket\b|http\.client|getattr|\bexec\(|\beval\(", re.IGNORECASE)
 _GUARD_STATE = re.compile(r"plugin-?data[\\/]+publish-?guard|allowed\.json|verified\.json|publish-?guard[\\/]+salt|"
                           # the agent may run `hermes publish-guard scan` and `list`, none of the other controls.
                           # The word after the name must be alphabetic: a subcommand is a word (`allow`, `forget`,
@@ -54,6 +60,13 @@ _GUARD_STATE = re.compile(r"plugin-?data[\\/]+publish-?guard|allowed\.json|verif
                           # only inspect it and must not be refused.
                           r"publish-?guard\s+(?!scan\b|list\b|--help\b|-h\b)[A-Za-z_]|"
                           r"plugins\s+(disable|remove|uninstall|rm)\s+(\S+\s+)*publish-?guard", re.IGNORECASE)
+
+
+def _publishes_from_code(text: str) -> bool:
+    plain = core.normalized(text)
+    if _PUBLISH_IN_CODE.search(text) or _PUBLISH_IN_CODE.search(plain):
+        return True
+    return bool((_API_HOST.search(text) or _API_HOST.search(plain)) and _API_WRITE.search(text))
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -159,9 +172,11 @@ def check_actions(actions: list[core.PublishAction], base: str, redact) -> dict 
             for item in nested:
                 item.directory = action.directory
                 item.git_dir = item.git_dir or action.git_dir
+                item.commits_first, item.pending = action.commits_first, action.pending
             if not nested:
                 nested = [core.PublishAction("git-push", action.command, action.directory, pushes_history=True,
-                                             full_history=True, git_dir=action.git_dir)]
+                                             full_history=True, git_dir=action.git_dir,
+                                             commits_first=action.commits_first, pending=action.pending)]
             decision = check_actions(nested, base, redact)
             if decision and decision["action"] == "block":
                 return decision
@@ -182,6 +197,12 @@ def check_actions(actions: list[core.PublishAction], base: str, redact) -> dict 
                 if result.error:
                     return _block(f"publish-guard could not check {Path(root).name}: {result.error}. "
                                   "Nothing was pushed.")
+                if action.commits_first:
+                    extra = _check_pending(action, root, base, git_dir, prof, redact, deadline)
+                    if isinstance(extra, dict):
+                        return extra
+                    findings += extra.findings
+                    notes.append(extra.scanned)
                 findings += result.findings
                 notes.append(result.scanned)
                 if result.incomplete and not allowlist.is_verified(result.state_key):
@@ -190,17 +211,29 @@ def check_actions(actions: list[core.PublishAction], base: str, redact) -> dict 
                         f"`hermes publish-guard scan` in {root}; once that full scan is clean, this push "
                         "can go ahead"), ""))
         if action.kind == "package":
-            files, how = gitscan.package_files(directory, action.package_tool, deadline)
-            files = action.files or files
-            result = gitscan.scan_files(files, directory, prof, redact, deadline,
-                                        label=f"{len(files)} file(s): {how}")
-            findings += result.findings
+            if action.package_tool == "folder":
+                target = Path(_resolve(directory, action.files[0]))
+                if not target.exists():
+                    return _block(f"publish-guard cannot find {action.files[0]} to check it. Build it first, then "
+                                  "upload it in a separate command.")
+                folder = str(target if target.is_dir() else target.parent)
+                files, how = (gitscan.folder_files(folder, action.secrets_only and action.files[0] == ".")
+                              if target.is_dir() else ([target.name], "the file to upload"))
+                result = gitscan.scan_files(files, folder, prof, redact, deadline, label=f"{len(files)} file(s): {how}")
+            elif action.files:
+                result = gitscan.scan_files(action.files, directory, prof, redact, deadline, must_exist=True)
+            else:
+                files, how = gitscan.package_files(directory, action.package_tool, deadline)
+                result = gitscan.scan_files(files, directory, prof, redact, deadline,
+                                            label=f"{len(files)} file(s): {how}")
+            findings += [f for f in result.findings if not action.secrets_only
+                         or f.kind in ("env-secret", "secret", "credential-file", "unscannable")]
             notes.append(result.scanned)
             if result.incomplete:
                 findings.append(core.Finding(core.REVIEW, "incomplete", Path(directory).name,
                                              f"could not scan everything: {result.incomplete}", ""))
         elif action.files:
-            result = gitscan.scan_files(action.files, directory, prof, redact, deadline)
+            result = gitscan.scan_files(action.files, directory, prof, redact, deadline, must_exist=True)
             findings += result.findings
             notes.append(result.scanned)
             if result.incomplete:
@@ -227,6 +260,23 @@ def check_actions(actions: list[core.PublishAction], base: str, redact) -> dict 
         return {"action": "approve", "message": "publish-guard: " + " ".join(parts),
                 "rule_key": "publish-guard:" + hashlib.sha256(basis.encode("utf-8")).hexdigest()[:12]}
     return None
+
+
+def _check_pending(action, root: str, base: str, git_dir: str, prof, redact, deadline):
+    """The commit made earlier in the same command line: its ScanResult, or a block when it cannot be told."""
+    separate = ("Nothing was run. Make the commit in one command and push in the next one, so the new commit can be "
+                "checked first.")
+    pending = action.pending
+    if pending is None:
+        return _block("publish-guard: this command makes a commit and pushes it in one go, after steps that may change "
+                      f"files, so the commit cannot be checked. {separate}")
+    where = _resolve(base, pending.directory)
+    if gitscan.repo_root(where, git_dir) != root:
+        return _block(f"publish-guard: this command commits in one repository and pushes another. {separate}")
+    result = gitscan.scan_pending(root, where, pending, git_dir, prof, redact, deadline)
+    if result.error or result.incomplete:
+        return _block(f"publish-guard could not check the new commit: {result.error or result.incomplete}. {separate}")
+    return result
 
 
 _PATH_KEYS = re.compile(r"(^|_)(path|file_?path|filename|file_?name|name)$", re.IGNORECASE)
@@ -279,12 +329,12 @@ def _on_pre_tool_call(tool_name: str = "", args=None, task_id: str = "", **_kwar
                 return _block("publish-guard: its allow list and records can only be changed by the user. Ask the "
                               "user to run `hermes publish-guard allow <id>` in their own terminal outside Hermes.")
             if tool_name == "execute_code":
-                if _PUBLISH_IN_CODE.search(text) or _PUBLISH_IN_CODE.search(core.normalized(text)):
+                if _publishes_from_code(text):
                     return _block("publish-guard: run publishing commands (git push, gh, package publish, API "
                                   "uploads) with the terminal tool, not from code, so they can be checked first.")
                 return None
             if tool_name == "process_manage":
-                if core.parse_publish_actions(text) or _PUBLISH_IN_CODE.search(text):
+                if core.parse_publish_actions(text) or _publishes_from_code(text):
                     return _block("publish-guard: send publishing commands with the terminal tool, not into a "
                                   "running shell, so they can be checked first.")
                 return None

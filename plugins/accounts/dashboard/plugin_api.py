@@ -13,6 +13,7 @@ say that auto-switching is off by design until the user turns it on.
 from __future__ import annotations
 
 import importlib.util
+import logging
 import sys
 import time
 from pathlib import Path
@@ -21,6 +22,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 _PLUGIN_DIR = Path(__file__).resolve().parent.parent
 
@@ -80,21 +82,38 @@ def _pool_state(provider: str) -> dict[str, dict[str, Any]]:
     return state
 
 
-def _session_provider(session_id: str) -> str:
-    if not session_id:
-        return ""
-    try:
-        from hermes_state import SessionDB
+_session_warned = False
 
-        db = SessionDB()
-        try:
-            resolved = db.resolve_session_id(session_id) or session_id
-            row = db.get_session(db.get_compression_tip(resolved) or resolved) or {}
-        finally:
-            db.close()
-        return str(row.get("billing_provider") or "").strip().lower()
-    except Exception:
-        return ""
+
+def _session_row(session_id: str) -> dict[str, Any]:
+    """The stored row of the chat (its newest part, when it was compressed), or {}.
+
+    Through Hermes's storage interface: ``hermes_state.SessionDB`` lost ``get_compression_tip`` in Hermes 1.1,
+    and the menu then showed the default provider in every chat. Failures are logged once, not hidden.
+    """
+    global _session_warned
+    if not session_id:
+        return {}
+    try:
+        from persistence_assembly import open_persistence_reader, profile_scope, store_exists
+
+        scope = profile_scope()
+        if not store_exists(scope):
+            return {}
+        with open_persistence_reader(scope.profile_dir) as store:
+            resolved = store.sessions.resolve_id(session_id) or session_id
+            record = store.sessions.get(store.lineage.tip(resolved) or resolved)
+            return dict(record.as_session_row()) if record is not None else {}
+    except Exception as exc:  # noqa: BLE001 - the page still works with the default model
+        if not _session_warned:
+            _session_warned = True
+            logger.warning("accounts: cannot read the current chat's provider and model (%s: %s); showing the "
+                           "default ones", type(exc).__name__, exc)
+        return {}
+
+
+def _session_provider(session_id: str) -> str:
+    return str(_session_row(session_id).get("billing_provider") or "").strip().lower()
 
 
 def _default_provider() -> str:
@@ -350,20 +369,8 @@ def _models_cfg():
 
 
 def _session_model(session_id: str) -> tuple[str, str]:
-    if not session_id:
-        return "", ""
-    try:
-        from hermes_state import SessionDB
-
-        db = SessionDB()
-        try:
-            resolved = db.resolve_session_id(session_id) or session_id
-            row = db.get_session(db.get_compression_tip(resolved) or resolved) or {}
-        finally:
-            db.close()
-        return str(row.get("billing_provider") or "").strip().lower(), str(row.get("model") or "").strip()
-    except Exception:
-        return "", ""
+    row = _session_row(session_id)
+    return str(row.get("billing_provider") or "").strip().lower(), str(row.get("model") or "").strip()
 
 
 def _default_model() -> tuple[str, str, str]:
@@ -437,6 +444,7 @@ def build_model_settings(provider: str = "", model: str = "", session: str = "")
         "detected": detected,
         "context_override": override,
         "saved": own, "defaults": default,
+        "customised": cfg.customised(),
         "fields": [{"name": n, "low": lo, "high": hi, "whole": kind is int} for n, (lo, hi, kind) in cfg.SAMPLING.items()],
         "nanogpt": {"active_key_kind": active_kind, "catalog_age": cfg.catalog_age(),
                     "catalog_known": bool(cfg.catalog())} if provider == cfg.NANOGPT else None,
@@ -451,6 +459,9 @@ class ModelSettingsBody(BaseModel):
     values: dict = {}
     context_window: int | None = None   # model scope; None = Auto
     set_context: bool = False           # only then is context_window applied
+    session: str = ""                   # the open chat, so the answer still says which model it uses
+    view_provider: str = ""             # the model the page shows, when another one was reset from the list
+    view_model: str = ""
 
 
 def _models_guard(fn, *args):
@@ -473,11 +484,14 @@ def save_model_settings(body: ModelSettingsBody):
     provider, model = body.provider.strip().lower(), body.model.strip()
 
     def run():
+        if body.set_context:
+            cfg.clean_context(body.context_window)  # before anything is written: a bad number saves nothing
         cfg.save_settings(provider, model, body.scope, body.values or {})
         if body.scope == "model" and body.set_context and provider and model:
             cfg.set_context_override(provider, model, body.context_window)
     _models_guard(run)
-    return {"message": "Saved. New requests use it at once.", **build_model_settings(provider, model)}
+    shown = (body.view_provider, body.view_model) if body.view_model else (provider, model)
+    return {"message": "Saved. New requests use it at once.", **build_model_settings(*shown, body.session)}
 
 
 @router.get("/model-settings/models")
