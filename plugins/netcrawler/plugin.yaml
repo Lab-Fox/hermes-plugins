@@ -1,30 +1,36 @@
 name: netcrawler
 label: NetCrawler
 kind: standalone
-version: 1.3.0
+version: 2.0.0
 manifest_version: 2
+requires_hermes: ">=1.1.0"
 author: Fox
 license: MIT
 description: >
-  Lets the agent search and read the web with no API key or account. Nothing to
-  set up: once on, the agent uses its tools (net_search, net_fetch, net_crawl,
-  net_extract, net_corpus...) whenever it needs the web, and you can simply ask
-  it to search, read a page or crawl a site. It gets past consent walls, age
-  gates and JS challenges by stepping up to a real browser, crawls whole sites,
-  extracts structured data and keeps a local searchable copy. The gear icon
-  here sets the browser, crawl limits, robots.txt and a proxy.
+  Keyless web search, stealth-browser fetching, site crawling, structured
+  extraction, API harvesting, and a persistent local FTS5 corpus for Hermes.
+  Zero API keys required: enable it and the agent gets 11 tools (net_search,
+  net_fetch, net_crawl, net_status, net_extract, net_corpus, net_api,
+  net_browse, net_session, net_replay, net_probe), an optional keyless
+  web_search/web_extract provider, /netcrawler slash commands, and CLI helpers.
+  Escalates from TLS-impersonating HTTP to a stealth browser to clear age gates,
+  consent walls, and JS challenges.
+optional_env:
+  - SEARXNG_URL
+  - BRAVE_SEARCH_API_KEY
+  - NETCRAWLER_PACK_HOME
 provides_tools:
-  - net_search
-  - net_fetch
-  - net_crawl
-  - net_status
-  - net_extract
-  - net_corpus
   - net_api
   - net_browse
-  - net_replay
-  - net_session
+  - net_corpus
+  - net_crawl
+  - net_extract
+  - net_fetch
   - net_probe
+  - net_replay
+  - net_search
+  - net_session
+  - net_status
 config_schema:
   browser_channel:
     type: str
@@ -75,5 +81,10 @@ config_schema:
     type: str
     default: ""
     label: HTTP proxy
-    description: Optional, e.g. http://user:pass@host:port. Applies to HTTP and browser rungs.
+    description: Optional, e.g. http://user:pass@host:port. Applies to HTTP, search, and browser rungs.
+  pack_home:
+    type: str
+    default: ""
+    label: Browser-pack directory
+    description: Optional path to browser-pack (auto-detects S:\Hermes\browser-pack, then D:\Hermes\browser-pack).
 tags: [crawler, scraping, search, anti-bot, research, corpus]

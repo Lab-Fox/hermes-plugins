@@ -209,26 +209,23 @@ def test_robots_gate_returns_allow_and_delay(server, ladder):
 
 
 # -------------------------------------------------------------------- tool
-class FakeCtx:
-    def get_config(self, key):
-        return None
+def test_net_api_handler_end_to_end(server):
+    from hermes_sdk.testing import FakeServices, TestHost
 
-
-def test_net_api_handler_end_to_end(server, tmp_path, monkeypatch):
-    tools = pytest.importorskip("netcrawler.tools")
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
-    tools.init(FakeCtx())
+    netcrawler = pytest.importorskip("netcrawler")
+    services = FakeServices(settings={"request_delay_ms": 0})
     REQUEST_LOG.clear()
 
-    raw = tools.net_api({"url": server + "/", "max_pages": 3, "per_page": 2, "max_items": 10})
-    payload = json.loads(raw)
-    assert payload["ok"], payload
-    assert payload["kind"] == "wp"
-    assert payload["records"] == 5
-    assert payload["stored"] == 5
-    assert payload["items_path"] == ""
-    assert "title" in payload["fields"]
-    assert payload["sample"][0]["title"] == "Alpha & Omega"
-    # The probe page is reused as page 1: 3 pages of data, but page 1 is fetched once.
-    post_calls = [p for p in REQUEST_LOG if p.startswith("/wp-json/wp/v2/posts")]
-    assert len(post_calls) == 3, post_calls
+    with TestHost(netcrawler.plugin, services=services) as host:
+        raw = host.call_tool("net_api", {"url": server + "/", "max_pages": 3, "per_page": 2, "max_items": 10})
+        payload = json.loads(raw)
+        assert payload["ok"], payload
+        assert payload["kind"] == "wp"
+        assert payload["records"] == 5
+        assert payload["stored"] == 5
+        assert payload["items_path"] == ""
+        assert "title" in payload["fields"]
+        assert payload["sample"][0]["title"] == "Alpha & Omega"
+        # The probe page is reused as page 1: 3 pages of data, but page 1 is fetched once.
+        post_calls = [p for p in REQUEST_LOG if p.startswith("/wp-json/wp/v2/posts")]
+        assert len(post_calls) == 3, post_calls

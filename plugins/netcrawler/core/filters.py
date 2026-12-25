@@ -102,8 +102,11 @@ def prune_tree(html: str):
     kept: list[object] = []
     kept_ids: set[int] = set()
     for _score, el in scored:
-        # Skip a block whose ancestor is already kept: the ancestor carries it.
+        # Skip a block whose ancestor is already kept (ancestor carries it) OR
+        # that wraps an already-kept higher-scoring child (avoid duplicating text).
         if any(id(anc) in kept_ids for anc in el.iterancestors()):
+            continue
+        if any(id(desc) in kept_ids for desc in el.iterdescendants()):
             continue
         kept.append(el)
         kept_ids.add(id(el))

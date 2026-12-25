@@ -21,8 +21,9 @@ import hashlib
 import hmac
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 from urllib.parse import urljoin, urlsplit
 
 # Quoted path-like strings inside a JS bundle: "/v2/scenes", `/api/x/${id}`.
@@ -104,6 +105,9 @@ def _read_head(response: Any, limit: int) -> tuple[int, bytes]:
     return len(buf), bytes(buf[:limit])
 
 
+_UNRANGED_MAX_BYTES = 65536
+
+
 def probe_matrix(
     client: Any,
     urls: Iterable[str],
@@ -112,26 +116,40 @@ def probe_matrix(
     referer: str = "",
     range_bytes: int = 1024,
     follow: bool = True,
+    method: str = "GET",
+    concurrency: int = 6,
+    is_interrupted: Optional[Callable[[], bool]] = None,
 ) -> list[dict[str, Any]]:
-    """Fetch each URL with a ranged GET and return one row per variant.
+    """Fetch each URL with a ranged GET (or HEAD) and return one row per variant.
 
     A ranged GET is what makes this safe to point at media: a 1 KB slice tells
     you 206 vs 404 vs 403 without pulling a gigabyte. Servers that ignore
-    ``Range`` are capped client-side at ``range_bytes``.
+    ``Range`` (or calls with ``range_bytes=0``) are capped client-side so a large
+    file cannot blow memory.
     """
-    session = getattr(client, "session", client)
+    url_list = list(urls)
+    if not url_list:
+        return []
+    verb = "HEAD" if str(method or "GET").upper() == "HEAD" else "GET"
     send_headers = dict(headers or {})
     if referer:
         send_headers.setdefault("Referer", referer)
-    if range_bytes > 0:
+    if verb == "GET" and range_bytes > 0:
         send_headers.setdefault("Range", f"bytes=0-{max(0, range_bytes - 1)}")
+    read_cap = max(1, range_bytes) if range_bytes > 0 else _UNRANGED_MAX_BYTES
 
-    rows: list[dict[str, Any]] = []
-    for url in urls:
+    def _probe_one(url: str) -> dict[str, Any]:
+        if is_interrupted and is_interrupted():
+            return {"url": url, "status": 0, "error": "interrupted"}
         row: dict[str, Any] = {"url": url}
         try:
-            response = session.get(url, headers=send_headers, stream=True, allow_redirects=follow)
-            read, head = _read_head(response, max(1, range_bytes))
+            session = getattr(client, "session", client)
+            if verb == "HEAD":
+                response = session.head(url, headers=send_headers, allow_redirects=follow)
+                read, head = 0, b""
+            else:
+                response = session.get(url, headers=send_headers, stream=True, allow_redirects=follow)
+                read, head = _read_head(response, read_cap)
             resp_headers = {str(k).lower(): str(v) for k, v in dict(response.headers or {}).items()}
             try:
                 response.close()
@@ -150,8 +168,13 @@ def probe_matrix(
                 row["redirected"] = True
         except Exception as exc:  # noqa: BLE001 - one bad variant must not kill the matrix
             row.update({"status": 0, "error": f"{type(exc).__name__}: {exc}"})
-        rows.append(row)
-    return rows
+        return row
+
+    workers = max(1, min(int(concurrency or 1), len(url_list), 8))
+    if workers == 1:
+        return [_probe_one(u) for u in url_list]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(_probe_one, url_list))
 
 
 def _sniff(head: bytes, content_type: str) -> str:
@@ -204,6 +227,7 @@ def harvest(
     referer: str = "",
     headers: Optional[dict[str, str]] = None,
     page_html: str = "",
+    is_interrupted: Optional[Callable[[], bool]] = None,
 ) -> dict[str, Any]:
     """Fetch a page (unless ``page_html`` given), then mine its scripts."""
     session = getattr(client, "session", client)
@@ -226,6 +250,8 @@ def harvest(
     all_urls: set[str] = set()
     fetched: list[dict[str, Any]] = []
     for src in scripts:
+        if is_interrupted and is_interrupted():
+            break
         entry: dict[str, Any] = {"url": src}
         try:
             response = session.get(src, headers=send_headers)

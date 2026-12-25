@@ -69,6 +69,15 @@ class Ladder:
         self.limiter = RateLimiter(settings.request_delay_ms)
         self.enable_browser = enable_browser
 
+    def close(self) -> None:
+        self.http.close()
+
+    def __enter__(self) -> "Ladder":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
     # ------------------------------------------------------------------ http
     def _http(self, url: str, referer: str = "") -> FetchResult:
         host = host_of(url)
@@ -113,15 +122,15 @@ class Ladder:
             result.error = "no Wayback snapshot available"
             return result
         snap = snapshot_url.replace("http://", "https://", 1)
+        # Use Wayback's raw/id_ modifier so archived HTML has no injected toolbar.
+        if "/web/" in snap and "id_/" not in snap and timestamp:
+            snap = snap.replace(f"/web/{timestamp}/", f"/web/{timestamp}id_/", 1)
         got = self._http(snap)
         got.method = "archive"
         got.provenance = "snapshot"
         got.url = url
         got.headers["x-netcrawler-snapshot"] = timestamp
-        if got.ok:
-            got.text = got.text.replace(
-                "//web.archive.org/web/", "//web.archive.org/web/"
-            )
+        got.headers["x-netcrawler-snapshot-url"] = snap
         return got
 
     # ------------------------------------------------------------------ main
@@ -135,10 +144,14 @@ class Ladder:
         referer: str = "",
         headless: Optional[bool] = None,
         try_api: bool = False,
+        is_interrupted: Optional[Callable[[], bool]] = None,
     ) -> FetchResult:
         """Fetch one URL down the ladder. Never raises."""
         url = normalize(url) or url
         attempts: list[dict] = []
+
+        if is_interrupted and is_interrupted():
+            return FetchResult(url=url, final_url=url, ok=False, error="interrupted")
 
         if mode in ("auto", "http"):
             primary = self._http(url, referer)
@@ -149,6 +162,9 @@ class Ladder:
             if mode == "http":
                 primary.attempts = attempts
                 return primary
+
+        if is_interrupted and is_interrupted():
+            return FetchResult(url=url, final_url=url, ok=False, attempts=attempts, error="interrupted")
 
         wants_browser = self.enable_browser and (
             allow_browser is not False
@@ -165,6 +181,8 @@ class Ladder:
         # A data endpoint behind the same wall (API-first pivot).
         if try_api and mode in ("auto", "browser"):
             for candidate in api_variants(url):
+                if is_interrupted and is_interrupted():
+                    return FetchResult(url=url, final_url=url, ok=False, attempts=attempts, error="interrupted")
                 probe = self._http(candidate)
                 looks_json = "json" in (probe.content_type or "").lower()
                 _attempt(attempts, "api", probe, variant=candidate)
@@ -173,7 +191,7 @@ class Ladder:
                     probe.attempts = attempts
                     return probe
 
-        if self.settings.archive_fallback:
+        if self.settings.archive_fallback and not (is_interrupted and is_interrupted()):
             archived = self._archive(url)
             _attempt(attempts, "archive", archived)
             if archived.ok:

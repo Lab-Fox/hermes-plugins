@@ -109,15 +109,22 @@ def run(req: dict[str, Any]) -> dict[str, Any]:
             started = time.monotonic()
             gates_hit: list[str] = []
             try:
-                context = browser.new_context(
-                    viewport={"width": 1366, "height": 900},
-                    locale="en-US",
-                    ignore_https_errors=True,
-                )
+                context_kwargs: dict[str, Any] = {
+                    "viewport": {"width": 1366, "height": 900},
+                    "locale": "en-US",
+                    "ignore_https_errors": True,
+                }
+                user_agent = str(req.get("user_agent") or "").strip()
+                if user_agent:
+                    context_kwargs["user_agent"] = user_agent
+                context = browser.new_context(**context_kwargs)
                 page = context.new_page()
                 page.set_default_timeout(timeout_ms)
+                nav_status = 200
                 try:
-                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    if response is not None and getattr(response, "status", None):
+                        nav_status = int(response.status)
                 except Exception as exc:
                     last_error = f"{channel} goto: {exc}"
                     context.close()
@@ -179,7 +186,7 @@ def run(req: dict[str, Any]) -> dict[str, Any]:
                 browser.close()
                 return {
                     "ok": True,
-                    "status": 200,
+                    "status": nav_status,
                     "final_url": final_url,
                     "title": title,
                     "html": html,

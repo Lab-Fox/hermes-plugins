@@ -59,6 +59,7 @@ def render(
         "headless": settings.headless if headless is None else bool(headless),
         "timeout_s": settings.timeout_s,
         "proxy": settings.proxy,
+        "user_agent": settings.user_agent,
         "dismiss_gates": dismiss_gates,
         "patterns": pattern_payload(),
     }
@@ -127,6 +128,6 @@ def render(
     result.gates_clicked = list(payload.get("gates_clicked") or [])
     result.headers = {"x-netcrawler-channel": str(payload.get("channel") or "")}
     result.blocked = "challenge-page" if payload.get("blocked") else ""
-    result.ok = bool(html) and not result.blocked
+    result.ok = bool(html) and (result.status == 0 or result.status < 400) and not result.blocked
     result.extra_cookies = dict(payload.get("cookies") or {})  # type: ignore[attr-defined]
     return result

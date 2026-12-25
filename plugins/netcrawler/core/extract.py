@@ -305,17 +305,14 @@ def extract_document(result: FetchResult, *, query: str = "") -> dict[str, Any]:
 
     html = result.text or ""
     tree = _parse(html)
+    # Harvest metadata, links, feeds and JSON-LD BEFORE any fallback mutates `tree`
+    # by stripping <script> elements.
+    links = extract_links(tree, url)
+    feeds = extract_feeds(tree, url)
+    jsonld = extract_jsonld(tree)
+    spa_state = extract_spa_state(html)
+
     text, markdown, meta = _trafilatura(html, url)
-    if len(text.split()) < 40:
-        fallback = _justext(html)
-        if len(fallback.split()) > len(text.split()):
-            text = fallback
-            markdown = markdown or _html_to_markdown(fallback)
-    if len(text.split()) < 20:
-        plain = _plain_text(tree)
-        if len(plain.split()) > len(text.split()):
-            text = plain
-            markdown = markdown or plain
 
     title = meta.get("title") or ""
     if not title and tree is not None:
@@ -340,6 +337,17 @@ def extract_document(result: FetchResult, *, query: str = "") -> dict[str, Any]:
     if not lang and tree is not None:
         lang = (tree.xpath("/html/@lang") or [""])[0][:12]
 
+    if len(text.split()) < 40:
+        fallback = _justext(html)
+        if len(fallback.split()) > len(text.split()):
+            text = fallback
+            markdown = markdown or _html_to_markdown(fallback)
+    if len(text.split()) < 20:
+        plain = _plain_text(tree)
+        if len(plain.split()) > len(text.split()):
+            text = plain
+            markdown = markdown or plain
+
     doc.update(
         title=title[:300],
         description=description,
@@ -350,10 +358,10 @@ def extract_document(result: FetchResult, *, query: str = "") -> dict[str, Any]:
         sitename=(meta.get("sitename") or "")[:120],
         text=text,
         markdown=markdown,
-        links=extract_links(tree, url),
-        feeds=extract_feeds(tree, url),
-        jsonld=extract_jsonld(tree),
-        spa_state=extract_spa_state(html),
+        links=links,
+        feeds=feeds,
+        jsonld=jsonld,
+        spa_state=spa_state,
     )
     doc["words"] = len(text.split())
     doc["content_hash"] = content_hash(text)
@@ -369,10 +377,31 @@ def _pdf_title(text: str) -> str:
     return ""
 
 
+_STOPWORDS = frozenset({
+    "about", "after", "again", "against", "also", "been", "before", "being", "between",
+    "both", "could", "does", "doing", "down", "during", "each", "from", "further",
+    "have", "having", "here", "into", "just", "more", "most", "only", "other", "over",
+    "same", "should", "some", "such", "than", "that", "their", "them", "then", "there",
+    "these", "they", "this", "those", "through", "under", "until", "very", "what",
+    "when", "where", "which", "while", "with", "would", "your",
+})
+
+
 def relevance_terms(doc: dict[str, Any], query: str) -> set[str]:
-    """Distinct query-ish terms present in a document, for adaptive stopping."""
+    """Distinct topical terms introduced by a query-relevant document.
+
+    Returning only ``vocab & wanted`` saturates after 1-2 pages (the query has
+    only a handful of words). Instead, if the page matches the query, return its
+    distinct non-stopword content terms so adaptive stopping tracks real
+    marginal information gain across the site.
+    """
     if not query:
         return set()
-    vocab = set(re.findall(r"[a-z0-9]{4,}", (doc.get("text") or "").lower()))
+    tokens = re.findall(r"[a-z0-9]{4,}", (doc.get("text") or "").lower())
+    if not tokens:
+        return set()
+    vocab = set(tokens)
     wanted = set(re.findall(r"[a-z0-9]{4,}", query.lower())) | set(tokens_from_url(query))
-    return vocab & wanted
+    if not (vocab & wanted):
+        return set()
+    return {t for t in tokens[:250] if t not in _STOPWORDS and not t.isdigit()}

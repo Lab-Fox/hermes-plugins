@@ -194,10 +194,12 @@ Details: [`plugins/desktop-extras/README.md`](plugins/desktop-extras/README.md).
 ## NetCrawler
 
 Tools: `net_search`, `net_fetch`, `net_crawl`, `net_extract`, `net_corpus`, `net_status`, `net_api`,
-`net_browse`, `net_replay`, `net_session`. Search needs no API key. Fetching starts with a fast HTTP
-request and moves to a real browser (an installed Chrome or Edge, via Patchright) when a page needs
-JavaScript or shows a consent or age gate. It follows robots.txt and keeps a per-site delay by default.
-Respect each site's terms of use.
+`net_browse`, `net_replay`, `net_session`, `net_probe`. Search needs no API key. Fetching starts with a
+fast HTTP request and moves to a real browser (an installed Chrome or Edge, via Patchright) when a page
+needs JavaScript or shows a consent or age gate. It follows robots.txt and keeps a per-site delay by
+default. Built on the Hermes v1.1+ Python SDK (`hermes_sdk`), it also registers an optional keyless
+`WebSearchProvider` (`web.backend: netcrawler`), `/netcrawler` slash commands, `hermes netcrawler` CLI
+subcommands, and automatic idle corpus maintenance. Respect each site's terms of use.
 
 ## Resourceful
 
@@ -233,7 +235,7 @@ Run with Hermes's own Python (some tests need FastAPI and Hermes's modules):
 ```bash
 cd plugins/accounts       && python -m unittest discover -s tests -t tests && node --test tests/
 cd plugins/desktop-extras && python -m unittest discover -s tests -t tests && node --test tests/
-cd plugins/netcrawler     && python -m pytest tests/test_core.py tests/test_api.py
+cd plugins/netcrawler     && python -m pytest tests/test_core.py tests/test_api.py tests/test_probe.py tests/test_sdk_and_fixes.py
 cd plugins/resourceful/tests   && python -m unittest discover -s .
 cd plugins/publish-guard/tests && python -m unittest discover -s .
 ```

@@ -126,11 +126,13 @@ class CrawlJob:
         self._terms_seen: set[str] = set()
         self._recent_gain: list[int] = []
         self.stopped_reason = ""
+        self._include_re = re.compile(options.include, re.I) if options.include else None
+        self._exclude_re = re.compile(options.exclude, re.I) if options.exclude else None
 
     # ------------------------------------------------------------- frontier
     def _priority(self, url: str, anchor: str, depth: int) -> float:
         if self.options.strategy == "dfs":
-            return float(depth)
+            return -float(depth)
         if self.options.strategy == "best-first":
             return -_score_url(url, anchor, depth, self.options.query)
         return float(depth)
@@ -143,13 +145,12 @@ class CrawlJob:
         if not key or is_asset(norm):
             return False
         if self.options.same_site and not in_scope(
-            norm, self.options.seed, self.options.include, self.options.exclude,
-            allow_subdomains=self.options.allow_subdomains,
+            norm, self.options.seed, allow_subdomains=self.options.allow_subdomains,
         ):
             return False
-        if self.options.include and not re.search(self.options.include, norm, re.I):
+        if self._include_re and not self._include_re.search(norm):
             return False
-        if self.options.exclude and re.search(self.options.exclude, norm, re.I):
+        if self._exclude_re and self._exclude_re.search(norm):
             return False
         if is_noise(norm):
             return False
@@ -176,9 +177,10 @@ class CrawlJob:
     # --------------------------------------------------------------- robots
     def _robots_for(self, url: str) -> tuple[RobotsRules, list[str]]:
         host = host_of(url)
-        if host in self._robots:
-            rules = self._robots[host]
-            return rules, rules.sitemaps
+        with self._lock:
+            cached = self._robots.get(host)
+        if cached is not None:
+            return cached, cached.sitemaps
         base = origin(url)
         result = self.ladder.fetch(f"{base}/robots.txt", mode="http", allow_browser=False)
         if result.ok and result.text:
@@ -188,8 +190,9 @@ class CrawlJob:
                 self.ladder.limiter.set_override(host, delay)
         else:
             rules = RobotsRules()
-        self._robots[host] = rules
-        return rules, rules.sitemaps
+        with self._lock:
+            existing = self._robots.setdefault(host, rules)
+        return existing, existing.sitemaps
 
     # -------------------------------------------------------------- sitemaps
     def _seed_from_sitemaps(self) -> int:
@@ -350,6 +353,7 @@ class CrawlJob:
             self.status = "failed"
             self.error = f"{type(exc).__name__}: {exc}"
         finally:
+            self.ladder.close()
             self.corpus.update_run(self.id, status=self.status, counts=self.counts())
             self.corpus.prune(self.settings.corpus_max_docs)
 
@@ -427,6 +431,18 @@ def get_job(job_id: str) -> Optional[CrawlJob]:
 def list_jobs() -> list[CrawlJob]:
     with _JOBS_LOCK:
         return list(_JOBS.values())
+
+
+def cancel_all() -> int:
+    """Cancel every running crawl job (called on plugin unload)."""
+    with _JOBS_LOCK:
+        jobs = list(_JOBS.values())
+    cancelled = 0
+    for job in jobs:
+        if job.status in ("pending", "running"):
+            job.cancel()
+            cancelled += 1
+    return cancelled
 
 
 def job_status(corpus: Corpus, job_id: str) -> dict[str, Any]:

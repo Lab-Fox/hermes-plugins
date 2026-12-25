@@ -19,7 +19,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
-from urllib.parse import quote, urlsplit, urlunsplit, urljoin
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 from .fetch import Ladder
 from .robots import RobotsRules
@@ -170,7 +170,37 @@ def next_url_from(payload: Any, headers: dict[str, str], current: str) -> str:
         if isinstance(value, str) and value:
             return urljoin(current, value)
 
+    # Cursor-based pagination (GraphQL / modern REST APIs).
+    cursor = _extract_cursor(payload)
+    if cursor:
+        return _with_query_param(current, "cursor", cursor)
+
     return ""
+
+
+def _extract_cursor(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    page_info = dig(payload, "pageInfo") or dig(payload, "page_info") or dig(payload, "meta.pagination")
+    if isinstance(page_info, dict):
+        has_next = page_info.get("hasNextPage", page_info.get("has_next_page", True))
+        if has_next:
+            for key in ("endCursor", "end_cursor", "nextCursor", "next_cursor"):
+                val = page_info.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    for key in ("next_cursor", "nextCursor"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _with_query_param(url: str, key: str, value: str) -> str:
+    parts = urlsplit(url)
+    pairs = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != key]
+    pairs.append((key, value))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(pairs, doseq=True), ""))
 
 
 def total_from(payload: Any, headers: dict[str, str]) -> int:
@@ -259,7 +289,7 @@ class Probe:
     error: str = ""
 
 
-def probe(ladder: Ladder, endpoint: Endpoint, per_page: int = 1) -> Probe:
+def probe(ladder: Ladder, endpoint: Endpoint, per_page: int = 1, items_path: str = "") -> Probe:
     """Fetch one page of a candidate and decide whether it is usable."""
     url = endpoint.url
     if endpoint.kind == "wp":
@@ -271,7 +301,7 @@ def probe(ladder: Ladder, endpoint: Endpoint, per_page: int = 1) -> Probe:
     if payload is None:
         return Probe(False, endpoint, error=f"not json (http {result.status})")
 
-    items_path, items = find_list(payload)
+    found_path, items = find_list(payload, items_path)
     if not items:
         # A WP root returns a route table rather than records: reject it here so
         # discovery can fall through to a concrete collection.
@@ -283,7 +313,7 @@ def probe(ladder: Ladder, endpoint: Endpoint, per_page: int = 1) -> Probe:
     return Probe(
         ok=True,
         endpoint=endpoint,
-        items_path=items_path,
+        items_path=found_path,
         sample=items[0] if isinstance(items[0], dict) else {"value": items[0]},
         items=items,
         next_url=next_url,
@@ -312,6 +342,7 @@ def page_through(
     items_path: str = "",
     delay_s: float = 0.0,
     first: Optional[PageResult] = None,
+    is_interrupted: Optional[Any] = None,
 ) -> tuple[list[PageResult], list[str]]:
     """Follow pagination until the cap, the last page, or a repeat.
 
@@ -333,6 +364,9 @@ def page_through(
             return pages, errors
 
     while url and url not in seen and len(pages) < max(1, max_pages):
+        if is_interrupted and is_interrupted():
+            errors.append("interrupted")
+            break
         if delay_s:
             time.sleep(delay_s)
         seen.add(url)

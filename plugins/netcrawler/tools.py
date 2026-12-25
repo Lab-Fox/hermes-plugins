@@ -1,43 +1,45 @@
-"""Tool handlers — the Hermes-aware shell around the engine.
+"""NetCrawler SDK tools — typed inputs, host policy checks, and clean JSON outputs.
 
-Every handler: takes ``args`` (dict), returns a JSON string, never raises.
-Hermes context (config + plugin data dir) is injected once by ``register(ctx)``.
+All 11 tools keep their established names and ``toolset="netcrawler"`` so saved
+Hermes toolset selections continue working without change. Every handler returns
+a JSON string with ``{"ok": bool, ...}`` and never raises uncaught exceptions.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
-import threading
+import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal
 
-from . import schemas
+from pydantic import Field
+
+from hermes_sdk import Plugin, ToolCall, ToolParams
+
 from .core import api as api_mod
 from .core import jobs as crawl_jobs
 from .core import pack as pack_mod
+from .core import probe as probe_mod
 from .core.config import Settings
 from .core.extract import extract_document
-from .core.fetch import Ladder
-from .core.httpfetch import FetchResult, HttpClient
-from .core import probe as probe_mod
 from .core.filters import compact, prune_to_markdown
-from .core.search import Federation, Hit, hits_from_web_search
+from .core.httpfetch import FetchResult, HttpClient
+from .core.search import Hit, hits_from_web_search
 from .core.selectors import extract_records, records_to_csv
-from .core.store import Corpus
 from .core.urlutil import host_of, normalize
+from .runtime import (
+    NetCrawlerRuntime,
+    in_web_search_dispatch,
+    runtime_for,
+    set_web_search_dispatch,
+)
 
 logger = logging.getLogger("netcrawler.tools")
 
-_STATE: dict[str, Any] = {
-    "ctx": None,
-    "settings": None,
-    "corpus": None,
-    "federation": None,
-}
-_LOCK = threading.RLock()
+tools_plugin = Plugin()
 
 
 # --------------------------------------------------------------------- helpers
@@ -53,102 +55,41 @@ def _err(code: str, message: str, **payload: Any) -> str:
     return _json({"ok": False, "error": {"code": code, "message": message}, **payload})
 
 
-def init(ctx: Any) -> None:
-    """Wire Hermes context in. Called once from ``register(ctx)``."""
-    with _LOCK:
-        _STATE["ctx"] = ctx
-        _STATE["settings"] = _build_settings(ctx)
-        _STATE["corpus"] = None
-        _STATE["federation"] = None
-
-
-def _data_dir(ctx: Any) -> Path:
+def _int_arg(value: Any, default: int, lo: int, hi: int) -> int:
     try:
-        from plugins.plugin_storage import plugin_data_dir
-
-        return Path(plugin_data_dir("netcrawler"))
-    except Exception:
-        home = os.getenv("HERMES_HOME") or str(Path.home() / ".hermes")
-        return Path(home) / "plugin-data" / "netcrawler"
+        return max(lo, min(hi, int(value)))
+    except (TypeError, ValueError):
+        return default
 
 
-def _config_values(ctx: Any) -> dict[str, Any]:
-    values: dict[str, Any] = {}
-    keys = (
-        "browser_channel", "headless", "max_pages", "max_depth", "concurrency",
-        "request_delay_ms", "respect_robots", "archive_fallback", "timeout_s",
-        "corpus_max_docs", "proxy",
-    )
-    for key in keys:
-        try:
-            values[key] = ctx.get_config(key)
-        except Exception:
-            continue
-    return {k: v for k, v in values.items() if v is not None}
-
-
-def _build_settings(ctx: Any) -> Settings:
-    settings = Settings.build(_data_dir(ctx), _config_values(ctx))
-    try:
-        settings.ensure_dirs()
-    except OSError as exc:
-        logger.warning("could not create netcrawler data dir: %s", exc)
-    return settings
-
-
-def _settings(**overrides: Any) -> Settings:
-    """Current settings, with per-call overrides (never persisted)."""
-    with _LOCK:
-        base: Settings = _STATE.get("settings") or Settings.build(_data_dir(_STATE.get("ctx")))
-        if overrides:
-            copy = Settings(**{**base.__dict__})
-            for key, value in overrides.items():
-                if value is not None and hasattr(copy, key):
-                    setattr(copy, key, value)
-            return copy
-        return base
-
-
-def _corpus() -> Corpus:
-    with _LOCK:
-        if _STATE.get("corpus") is None:
-            settings = _settings()
-            _STATE["corpus"] = Corpus(settings.corpus_path)
-        return _STATE["corpus"]
-
-
-def _federation() -> Federation:
-    with _LOCK:
-        federation = _STATE.get("federation")
-        settings = _settings()
-        if federation is None or federation.settings is not settings:
-            federation = Federation(settings)
-            _STATE["federation"] = federation
-        return federation
-
-
-def _ladder(settings: Settings) -> Ladder:
-    corpus = _corpus()
-    return Ladder(
-        settings,
-        clearances=corpus.all_host_cookies(),
-        on_clearance=lambda host, cookies: corpus.set_host_cookies(host, cookies),
-    )
-
-
-def _dispatch_web_search(query: str, limit: int) -> list[Hit]:
-    """Ask Hermes' configured search provider for one more voter."""
-    ctx = _STATE.get("ctx")
-    if ctx is None or not hasattr(ctx, "dispatch_tool"):
+def _dispatch_web_search(ctx: ToolCall, query: str, limit: int) -> list[Hit]:
+    """Ask Hermes' configured web_search tool for one more voter (never recursing)."""
+    if in_web_search_dispatch():
         return []
     try:
-        result = ctx.dispatch_tool("web_search", {"query": query, "limit": max(1, min(limit, 20))})
+        configured = (
+            ctx.services.host_settings.get("web.search_backend")
+            or ctx.services.host_settings.get("web.backend")
+            or ""
+        )
+        if str(configured).strip().lower() == "netcrawler":
+            return []
+    except Exception:
+        pass
+
+    set_web_search_dispatch(True)
+    try:
+        result = ctx.services.tools.call(
+            "web_search", {"query": query, "limit": max(1, min(limit, 20))}
+        )
     except Exception as exc:
         logger.debug("web_search dispatch failed: %s", exc)
         return []
+    finally:
+        set_web_search_dispatch(False)
+
     hits = hits_from_web_search(result)
     if not hits and isinstance(result, str):
-        # Some surfaces wrap the payload as {"content": "<json>"}.
         try:
             wrapper = json.loads(result)
             if isinstance(wrapper, dict) and "content" in wrapper:
@@ -158,48 +99,338 @@ def _dispatch_web_search(query: str, limit: int) -> list[Hit]:
     return hits
 
 
-# ------------------------------------------------------------------- net_fetch
-def net_fetch(args: dict, **kwargs: Any) -> str:
+def _maybe_prune(rt: NetCrawlerRuntime, settings: Settings) -> None:
+    """Keep the corpus under ``corpus_max_docs`` after single-page writes."""
     try:
-        url = normalize(args.get("url") or "")
+        corp = rt.corpus()
+        if corp.stats()["documents"] > settings.corpus_max_docs:
+            corp.prune(settings.corpus_max_docs)
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------ param types
+class _PermissiveParams(ToolParams, extra="ignore"):
+    """Preserve backwards-compatible extra-key tolerance while validating known fields."""
+
+
+class NetSearchParams(_PermissiveParams):
+    query: str = Field(..., description="Search query.")
+    limit: int = Field(8, ge=1, le=30, description="Number of ranked results (default 8, max 30).")
+    fetch: bool = Field(
+        True,
+        description="Fetch and extract the top results (default true). Set false for links only.",
+    )
+    read_count: int = Field(
+        3, ge=0, le=8, description="How many of the top results to actually fetch (default 3, max 8)."
+    )
+    vertical: Literal["web", "news", "reference", "code", "papers", "discussions"] = Field(
+        "web",
+        description="Restrict or extend the source set: news, Wikipedia, Stack Overflow, arXiv, Reddit/HN.",
+    )
+    engines: list[str] | None = Field(
+        None,
+        description="Optional engine allow-list, e.g. ['ddg-html', 'bing-rss']. Omit for all.",
+    )
+    site: str = Field(
+        "",
+        description="Restrict results to a domain (appended as a site: operator and post-filtered).",
+    )
+    use_hermes_search: bool = Field(
+        True,
+        description="Also include the configured Hermes web_search provider as a voter (default true).",
+    )
+    max_chars: int = Field(
+        4000, ge=200, le=60000, description="Cap for each fetched page's returned text (default 4000)."
+    )
+
+
+class NetFetchParams(_PermissiveParams):
+    url: str = Field(..., description="Absolute http(s) URL.")
+    mode: Literal["auto", "http", "browser"] = Field(
+        "auto", description="Fetch strategy (default auto)."
+    )
+    headless: bool | None = Field(
+        None, description="Run the browser headless (default uses plugin setting, usually true)."
+    )
+    save: bool = Field(True, description="Store the document in the local corpus (default true).")
+    query: str = Field(
+        "", description="Optional focus query: also returns a pruned 'fit_markdown'."
+    )
+    max_chars: int = Field(
+        12000, ge=200, le=100000, description="Cap for returned markdown (default 12000)."
+    )
+
+
+class NetCrawlParams(_PermissiveParams):
+    url: str = Field(..., description="Seed URL (site root or a section).")
+    max_pages: int | None = Field(
+        None, ge=1, le=2000, description="Page cap (default from settings, usually 40, max 2000)."
+    )
+    max_depth: int | None = Field(
+        None, ge=0, le=8, description="Link depth (default from settings, usually 2, max 8)."
+    )
+    strategy: Literal["bfs", "dfs", "best-first"] = Field(
+        "bfs", description="Traversal order (default bfs)."
+    )
+    query: str = Field(
+        "",
+        description="What you are looking for — drives best-first ranking, fit_markdown and adaptive stopping.",
+    )
+    include: str = Field("", description="Regex: only URLs matching this.")
+    exclude: str = Field("", description="Regex: skip URLs matching this.")
+    use_sitemap: bool = Field(True, description="Seed from sitemaps (default true).")
+    respect_robots: bool | None = Field(
+        None, description="Obey robots.txt (default from settings, usually true)."
+    )
+    allow_browser: bool = Field(
+        True, description="Allow browser escalation during the crawl (default true)."
+    )
+    allow_subdomains: bool = Field(
+        True, description="Stay within the registrable domain (default true)."
+    )
+    concurrency: int | None = Field(
+        None, ge=1, le=8, description="Parallel fetches (default from settings, usually 4, max 8)."
+    )
+    deadline_s: int = Field(
+        600, ge=30, le=7200, description="Wall-clock budget for the whole crawl (default 600)."
+    )
+    adaptive: bool = Field(
+        True, description="Stop early when pages stop adding new relevant terms (default true)."
+    )
+    refresh: bool = Field(
+        False, description="Re-fetch pages even if they are already stored in the corpus (default false)."
+    )
+    wait_s: int = Field(
+        0, ge=0, le=600, description="If >0, block up to this many seconds and return the final summary."
+    )
+
+
+class NetStatusParams(_PermissiveParams):
+    job_id: str = Field("", description="Job id from net_crawl.")
+    action: Literal["status", "list", "cancel"] = Field(
+        "status", description="What to do (default status)."
+    )
+
+
+class NetExtractParams(_PermissiveParams):
+    url: str = Field("", description="Page URL (reuses recent HTML cache unless refresh=true).")
+    doc_id: int | None = Field(None, description="Alternatively: a corpus document id.")
+    html: str = Field("", description="Alternatively: raw HTML string to extract from directly.")
+    spec: dict[str, Any] = Field(
+        ...,
+        description=(
+            "Extraction spec: {item: 'css selector', fields: {name: 'sel' | "
+            "{selector|css|xpath, attr, all}}, limit: n}"
+        ),
+    )
+    format: Literal["json", "csv"] = Field("json", description="Output format (default json).")
+    refresh: bool = Field(False, description="Re-fetch even if the URL's HTML is cached.")
+    resolve_urls: bool = Field(
+        False, description="Absolutize extracted href/src attributes against the page URL."
+    )
+
+
+class NetCorpusParams(_PermissiveParams):
+    action: Literal["search", "get", "sites", "stats", "export", "delete", "prune"] = Field(
+        "search", description="Operation (default search)."
+    )
+    query: str = Field("", description="Full-text query for action=search.")
+    site: str = Field("", description="Restrict to a host substring (search/export/delete).")
+    limit: int = Field(10, ge=1, le=200, description="Max rows (default 10) or max_docs for prune.")
+    doc_id: int | None = Field(None, description="Document id for action=get or action=delete.")
+    url: str = Field("", description="URL for action=get or action=delete.")
+    path: str = Field("", description="Output directory for action=export.")
+    max_docs: int | None = Field(
+        None, ge=0, description="Optional target cap for action=prune (defaults to corpus_max_docs)."
+    )
+
+
+class NetApiParams(_PermissiveParams):
+    url: str = Field(..., description="Site root, any page on the site, or a JSON endpoint.")
+    endpoint: str = Field("", description="Explicit API collection URL; skips discovery.")
+    kind: Literal["auto", "wp", "json"] = Field("auto", description="Dialect hint (default auto).")
+    items_path: str = Field(
+        "",
+        description="Dotted path to the record list, e.g. 'data.items'. Auto-detected by default.",
+    )
+    fields: dict[str, str] | None = Field(
+        None,
+        description=(
+            "Field map {name: dotted.path}. Defaults to the WordPress set "
+            "(title, url, date, excerpt) or every scalar on the first record."
+        ),
+    )
+    per_page: int = Field(
+        100, ge=1, le=100, description="Records per request on page-style APIs (default 100, max 100)."
+    )
+    max_pages: int = Field(5, ge=1, le=50, description="Page cap (default 5, max 50).")
+    max_items: int = Field(200, ge=1, le=5000, description="Record cap (default 200, max 5000).")
+    store: bool = Field(True, description="Store each record in the corpus (default true).")
+
+
+class NetBrowseParams(_PermissiveParams):
+    url: str = Field(..., description="Page to render.")
+    session: str = Field(
+        "", description="Session id from net_session to render as that identity."
+    )
+    query: str = Field("", description="Focus the extracted markdown on this query.")
+    save: bool = Field(True, description="Store the page in the corpus (default true).")
+    headless: bool = Field(True, description="Headless render (default true).")
+    max_flows: int = Field(
+        120, ge=5, le=800, description="How many network requests to list (default 120)."
+    )
+    max_chars: int = Field(
+        12000, ge=500, le=60000, description="Cap for returned markdown (default 12000)."
+    )
+    timeout_s: float = Field(
+        90.0, ge=5.0, le=300.0, description="Hard deadline for the render (default 90)."
+    )
+
+
+class NetSessionParams(_PermissiveParams):
+    action: Literal["list", "capture", "show", "fork", "lineage"] = Field(
+        "list",
+        description="Operation (default list). lineage shows where a session came from and what it produced.",
+    )
+    url: str = Field("", description="Page for action=capture, or page to open for action=fork.")
+    id: str = Field("", description="Session id (first 12 chars is enough) for show/fork/lineage.")
+    label: str = Field("", description="Label for action=capture.")
+    wait_s: float = Field(
+        3.0, ge=0.0, le=60.0, description="Settle time before capturing (default 3)."
+    )
+
+
+class NetReplayParams(_PermissiveParams):
+    action: Literal["send", "diff"] = Field("send", description="Operation (default send).")
+    capture_id: int | None = Field(None, description="Capture to seed the request from.")
+    flow: int = Field(0, ge=0, description="Index within that capture (default 0).")
+    url: str = Field("", description="Request url when not seeding from a capture.")
+    method: str = Field("GET", description="HTTP method (default GET).")
+    headers: list[list[str]] | None = Field(
+        None, description="Ordered [name, value] pairs for a manual request. Order is preserved."
+    )
+    body: str | None = Field(None, description="Request body for a manual request.")
+    set_headers: list[str] | None = Field(
+        None, description="Headers to add or replace, e.g. ['Referer: https://x/']."
+    )
+    drop_headers: list[str] | None = Field(None, description="Headers to remove.")
+    header_order: str | None = Field(
+        None, description="Comma-separated header names to move to the front, in that order."
+    )
+    body_replace: list[str] | None = Field(
+        None, description="[old, new] substring replacement inside the body."
+    )
+    change_method: str | None = Field(None, description="Mutate the method.")
+    change_url: str | None = Field(None, description="Mutate the url.")
+    change_body: str | None = Field(None, description="Replace the whole body.")
+    label: str = Field("", description="Label for this replay.")
+    a: int | None = Field(None, description="First replay id for action=diff.")
+    b: int | None = Field(None, description="Second replay id for action=diff.")
+    timeout_s: float = Field(30.0, ge=1.0, le=180.0, description="Request timeout (default 30).")
+
+
+class NetProbeParams(_PermissiveParams):
+    mode: Literal["matrix", "endpoints", "jwt"] = Field(
+        ...,
+        description="matrix = URL variant table; endpoints = JS bundle harvest; jwt = decode/crack.",
+    )
+    url: str = Field(
+        "", description="matrix: base URL (a file URL's directory is used). endpoints: page URL."
+    )
+    paths: list[str] | None = Field(
+        None, description="matrix: relative paths or absolute URLs to test against the base."
+    )
+    template: str = Field(
+        "", description="matrix: full URL with {value} placeholder, expanded once per value."
+    )
+    values: list[str] | None = Field(None, description="matrix: values substituted into template.")
+    headers: list[str] | None = Field(
+        None, description="Headers as 'Name: value' strings, applied to every request."
+    )
+    referer: str = Field("", description="Referer to send (some CDNs gate on it).")
+    range_bytes: int = Field(
+        1024,
+        ge=0,
+        le=65536,
+        description="Bytes requested per variant (default 1024). 0 sends no Range header.",
+    )
+    method: Literal["GET", "HEAD"] = Field(
+        "GET", description="matrix: HTTP verb (default GET; use HEAD for header-only checks)."
+    )
+    follow: bool = Field(True, description="Follow redirects (default true).")
+    max_scripts: int = Field(
+        25, ge=1, le=60, description="endpoints: bundle cap (default 25)."
+    )
+    token: str = Field("", description="jwt: the token to inspect.")
+    wordlist: list[str] | None = Field(
+        None, description="jwt: candidate HS256 secrets to test."
+    )
+
+
+# ------------------------------------------------------------------- net_fetch
+@tools_plugin.tool(
+    toolset="netcrawler",
+    summary="Fetch a URL with HTTP-to-stealth-browser escalation",
+)
+def net_fetch(ctx: ToolCall, params: NetFetchParams) -> str:
+    """Fetch ONE url and return its clean markdown, metadata and links.
+
+    This is the tool for a page a plain fetch refused: it escalates from a
+    TLS-impersonating HTTP request to a real stealth browser that dismisses
+    'you must be 18' age gates, cookie/consent walls and newsletter modals, and waits
+    out JavaScript challenges. It also reads PDFs, and recovers client-rendered data
+    from embedded state (__NEXT_DATA__ and friends).
+    Use mode='browser' to force the browser, mode='http' to stay fast, 'auto' (default)
+    to escalate only when needed.
+    """
+    rt = runtime_for(ctx.services)
+    try:
+        url = normalize(params.url)
         if not url:
             return _err("bad_url", "net_fetch needs an absolute http(s) url")
-        mode = str(args.get("mode") or "auto").lower()
-        if mode not in ("auto", "http", "browser"):
-            mode = "auto"
-        settings = _settings()
-        ladder = _ladder(settings)
-        result = ladder.fetch(
-            url,
-            mode=mode,
-            dismiss_gates=True,
-            headless=args.get("headless"),
-            allow_browser=(mode != "http"),
-            try_api=True,
-        )
-        attempts = result.attempts
+        if denied := rt.check_url(url):
+            return _err("policy_denied", denied, url=url)
+
+        settings = rt.settings()
+        with rt.ladder(settings) as ladder:
+            result = ladder.fetch(
+                url,
+                mode=params.mode,
+                dismiss_gates=True,
+                headless=params.headless,
+                allow_browser=(params.mode != "http"),
+                try_api=True,
+                is_interrupted=lambda: ctx.interrupted,
+            )
+
         if not result.ok:
             return _json({
                 "ok": False,
                 "url": url,
                 "blocked": result.blocked,
-                "attempts": attempts,
+                "attempts": result.attempts,
                 "error": {
                     "code": "fetch_failed",
-                    "message": result.error or "all rungs failed",
+                    "message": rt.safe_error(result.error or "all rungs failed", url),
                 },
             })
 
-        query = str(args.get("query") or "")
-        doc = extract_document(result, query=query)
-        if query and result.is_html:
-            doc["fit_markdown"] = prune_to_markdown(result.text, query)
-        saved_id = 0
-        if args.get("save", True) is not False:
-            saved_id = _corpus().upsert_doc(doc).get("id", 0)
+        if result.is_html and result.text:
+            rt.cache_html(url, result.text)
+            if result.final_url and result.final_url != url:
+                rt.cache_html(result.final_url, result.text)
 
-        max_chars = int(args.get("max_chars") or 12000)
-        payload = {
+        doc = extract_document(result, query=params.query)
+        if params.query and result.is_html:
+            doc["fit_markdown"] = prune_to_markdown(result.text, params.query)
+
+        saved_id = 0
+        if params.save:
+            saved_id = rt.corpus().upsert_doc(doc).get("id", 0)
+            _maybe_prune(rt, settings)
+
+        payload: dict[str, Any] = {
             "ok": True,
             "url": doc["url"],
             "final_url": doc["final_url"],
@@ -212,29 +443,45 @@ def net_fetch(args: dict, **kwargs: Any) -> str:
             "words": doc["words"],
             "kind": doc["kind"],
             "content_hash": doc["content_hash"],
-            "markdown": compact(doc.get("markdown") or doc.get("text") or "", max_chars),
+            "markdown": compact(doc.get("markdown") or doc.get("text") or "", params.max_chars),
             "links": (doc.get("links") or [])[:60],
             "jsonld": doc.get("jsonld") or [],
             "spa_state_keys": sorted((doc.get("spa_state") or {}).keys()),
-            "attempts": attempts,
+            "attempts": result.attempts,
             "doc_id": saved_id,
         }
-        if query and doc.get("fit_markdown"):
-            payload["fit_markdown"] = compact(doc["fit_markdown"], max_chars)
+        if params.query and doc.get("fit_markdown"):
+            payload["fit_markdown"] = compact(doc["fit_markdown"], params.max_chars)
         return _json(payload)
     except Exception as exc:
         logger.exception("net_fetch failed")
-        return _err("internal", f"{type(exc).__name__}: {exc}")
+        return _err("internal", rt.safe_error(exc, params.url))
 
 
 # ------------------------------------------------------------------ net_search
-def _read_one(url: str, settings: Settings, max_chars: int) -> dict[str, Any]:
+def _read_one(
+    rt: NetCrawlerRuntime,
+    url: str,
+    settings: Settings,
+    max_chars: int,
+    ctx: ToolCall,
+) -> dict[str, Any]:
+    if ctx.interrupted:
+        return {"url": url, "ok": False, "error": "interrupted"}
+    if denied := rt.check_url(url):
+        return {"url": url, "ok": False, "blocked": "policy-denied", "error": denied}
     try:
-        ladder = _ladder(settings)
-        result = ladder.fetch(url, try_api=True)
+        with rt.ladder(settings) as ladder:
+            result = ladder.fetch(url, try_api=True, is_interrupted=lambda: ctx.interrupted)
         if not result.ok:
-            return {"url": url, "ok": False, "blocked": result.blocked,
-                    "error": result.error or "fetch failed"}
+            return {
+                "url": url,
+                "ok": False,
+                "blocked": result.blocked,
+                "error": rt.safe_error(result.error or "fetch failed", url),
+            }
+        if result.is_html and result.text:
+            rt.cache_html(url, result.text)
         doc = extract_document(result)
         return {
             "url": doc["final_url"],
@@ -248,67 +495,77 @@ def _read_one(url: str, settings: Settings, max_chars: int) -> dict[str, Any]:
             "text": compact(doc.get("markdown") or doc.get("text") or "", max_chars),
         }
     except Exception as exc:
-        return {"url": url, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        return {"url": url, "ok": False, "error": rt.safe_error(exc, url)}
 
 
-def net_search(args: dict, **kwargs: Any) -> str:
+@tools_plugin.tool(
+    toolset="netcrawler",
+    summary="Keyless federated web search with page reading",
+)
+def net_search(ctx: ToolCall, params: NetSearchParams) -> str:
+    """Search the web with no API key and get back real page content, not just links.
+
+    Queries several free engines in parallel (DuckDuckGo, Bing, Yahoo, Google News,
+    Marginalia, optionally SearXNG/Brave/ddgs) and merges them by reciprocal rank.
+    By default it also fetches the top results down an anti-bot ladder and returns
+    their extracted text, so one call answers a research question.
+    Use this instead of web_search when you need the page contents, when results
+    must come from several engines, or when a single engine keeps returning nothing.
+    """
+    rt = runtime_for(ctx.services)
     try:
-        query = str(args.get("query") or "").strip()
+        query = params.query.strip()
         if not query:
             return _err("empty_query", "net_search needs a query")
-        limit = max(1, min(int(args.get("limit") or 8), 30))
-        site = str(args.get("site") or "").strip()
+
+        site = params.site.strip()
         search_query = f"{query} site:{site}" if site else query
-        vertical = str(args.get("vertical") or "web").lower()
-        engines = args.get("engines") or None
-        if isinstance(engines, str):
-            engines = [engines]
+        settings = rt.settings()
 
-        settings = _settings()
         extra: list[Hit] = []
-        if args.get("use_hermes_search", True) is not False:
-            extra = _dispatch_web_search(search_query, limit)
+        if params.use_hermes_search:
+            extra = _dispatch_web_search(ctx, search_query, params.limit)
 
-        merged = _federation().search(
-            search_query, limit=limit, engines=engines, vertical=vertical, extra=extra
+        merged = rt.federation(settings).search(
+            search_query,
+            limit=params.limit,
+            engines=params.engines,
+            vertical=params.vertical,
+            extra=extra,
         )
         results = merged.get("results") or []
         if site:
             results = [r for r in results if site.lower() in (r.get("url") or "").lower()] or results
 
-        if args.get("fetch", True) is not False and results:
-            read_count = max(0, min(int(args.get("read_count") or 3), 8))
-            max_chars = int(args.get("max_chars") or 4000)
-            if read_count:
-                # Try a few more than asked: news-engine links and redirect stubs
-                # often fail, and the caller cares about getting N readable pages.
-                window = results[: min(len(results), read_count * 3)]
-                urls = [r["url"] for r in window]
-                with ThreadPoolExecutor(max_workers=min(4, len(urls))) as pool:
-                    reads = list(pool.map(lambda u: _read_one(u, settings, max_chars), urls))
-                corpus = _corpus()
-                for item, read in zip(window, reads):
-                    item["read"] = read
-                    if read.get("ok") and read.get("text"):
-                        corpus.upsert_doc({
-                            "url": read["url"], "final_url": read["url"],
-                            "title": read.get("title") or "", "text": read["text"],
-                            "markdown": read["text"], "method": read.get("method") or "http",
-                            "words": read.get("words") or 0,
-                            "kind": read.get("kind") or "html",
-                            "content_hash": read.get("content_hash") or "",
-                            "simhash": read.get("simhash") or 0,
-                        })
-                summary = {
-                    "attempted": len(reads),
-                    "readable": sum(1 for r in reads if r.get("ok")),
-                }
-            else:
-                summary = {}
-        else:
-            summary = {}
+        summary: dict[str, Any] = {}
+        if params.fetch and results and params.read_count > 0 and not ctx.interrupted:
+            window = results[: min(len(results), params.read_count * 3)]
+            urls = [r["url"] for r in window]
+            with ThreadPoolExecutor(max_workers=min(4, len(urls))) as pool:
+                reads = list(pool.map(lambda u: _read_one(rt, u, settings, params.max_chars, ctx), urls))
+            corpus = rt.corpus()
+            readable_count = 0
+            for item, read in zip(window, reads):
+                item["read"] = read
+                if read.get("ok") and read.get("text"):
+                    readable_count += 1
+                    corpus.upsert_doc({
+                        "url": read["url"],
+                        "final_url": read["url"],
+                        "title": read.get("title") or "",
+                        "text": read["text"],
+                        "markdown": read["text"],
+                        "method": read.get("method") or "http",
+                        "words": read.get("words") or 0,
+                        "kind": read.get("kind") or "html",
+                        "content_hash": read.get("content_hash") or "",
+                        "simhash": read.get("simhash") or 0,
+                    })
+            summary = {"attempted": len(reads), "readable": readable_count}
+            if readable_count:
+                _maybe_prune(rt, settings)
 
-        payload = {
+        return _json({
             "ok": bool(results),
             "query": query,
             "count": len(results),
@@ -319,51 +576,74 @@ def net_search(args: dict, **kwargs: Any) -> str:
                 "code": "no_results",
                 "message": "every engine returned nothing or was blocked; retry later or narrow the query",
             },
-        }
-        return _json(payload)
+        })
     except Exception as exc:
         logger.exception("net_search failed")
-        return _err("internal", f"{type(exc).__name__}: {exc}")
+        return _err("internal", rt.safe_error(exc))
 
 
 # ------------------------------------------------------------------- net_crawl
-def net_crawl(args: dict, **kwargs: Any) -> str:
+@tools_plugin.tool(
+    toolset="netcrawler",
+    summary="Crawl a site into the local searchable corpus",
+)
+def net_crawl(ctx: ToolCall, params: NetCrawlParams) -> str:
+    """Crawl a whole site into the local corpus.
+
+    Discovers URLs from sitemaps, robots.txt and link following, obeys robots.txt
+    and crawl-delay, throttles per host, and supports bfs, dfs and best-first
+    traversal (best-first ranks links by relevance to 'query' and stops early once
+    the relevant part of the site is exhausted).
+    Runs as a background job and returns immediately with a job_id — poll it with
+    net_status, then search the results with net_corpus.
+    """
+    rt = runtime_for(ctx.services)
     try:
-        url = normalize(args.get("url") or "")
+        url = normalize(params.url)
         if not url:
             return _err("bad_url", "net_crawl needs an absolute http(s) url")
-        settings = _settings()
+        if denied := rt.check_url(url):
+            return _err("policy_denied", denied, url=url)
+
+        for label, pattern in (("include", params.include), ("exclude", params.exclude)):
+            if pattern:
+                try:
+                    re.compile(pattern, re.I)
+                except re.error as exc:
+                    return _err("bad_regex", f"invalid {label} regex {pattern!r}: {exc}")
+
+        settings = rt.settings()
         options = crawl_jobs.CrawlOptions(
             seed=url,
-            max_pages=max(1, min(int(args.get("max_pages") or settings.max_pages), 2000)),
-            max_depth=max(0, min(int(args.get("max_depth") or settings.max_depth), 8)),
-            strategy=str(args.get("strategy") or "bfs").lower(),
-            include=str(args.get("include") or ""),
-            exclude=str(args.get("exclude") or ""),
-            allow_subdomains=bool(args.get("allow_subdomains", True)),
-            use_sitemap=bool(args.get("use_sitemap", True)),
-            respect_robots=bool(args.get("respect_robots", settings.respect_robots)),
-            query=str(args.get("query") or ""),
-            allow_browser=bool(args.get("allow_browser", True)),
-            concurrency=max(1, min(int(args.get("concurrency") or settings.concurrency), 8)),
-            deadline_s=max(30, min(int(args.get("deadline_s") or 600), 7200)),
-            adaptive=bool(args.get("adaptive", True)),
+            max_pages=_int_arg(params.max_pages, settings.max_pages, 1, 2000),
+            max_depth=_int_arg(params.max_depth, settings.max_depth, 0, 8),
+            strategy=params.strategy,
+            include=params.include,
+            exclude=params.exclude,
+            allow_subdomains=params.allow_subdomains,
+            use_sitemap=params.use_sitemap,
+            respect_robots=settings.respect_robots if params.respect_robots is None else params.respect_robots,
+            query=params.query,
+            allow_browser=params.allow_browser,
+            concurrency=_int_arg(params.concurrency, settings.concurrency, 1, 8),
+            deadline_s=params.deadline_s,
+            adaptive=params.adaptive,
+            refresh=params.refresh,
         )
-        job = crawl_jobs.start_crawl(_corpus(), settings, options)
+        job = crawl_jobs.start_crawl(rt.corpus(), settings, options)
 
-        wait_s = int(args.get("wait_s") or 0)
-        if wait_s > 0:
-            deadline = min(wait_s, 600)
-            import time as _time
-
-            started = _time.monotonic()
-            while job.status in ("pending", "running") and _time.monotonic() - started < deadline:
-                _time.sleep(0.5)
+        if params.wait_s > 0:
+            started = time.monotonic()
+            while job.status in ("pending", "running") and time.monotonic() - started < params.wait_s:
+                if ctx.interrupted:
+                    job.cancel()
+                    break
+                time.sleep(0.4)
             payload = job.status_dict()
             payload["ok"] = True
-            payload["results"] = _corpus().search(
-                options.query or "", site=host_of(url), limit=5
-            ) if options.query else []
+            payload["results"] = (
+                rt.corpus().search(options.query, site=host_of(url), limit=5) if options.query else []
+            )
             return _json(payload)
 
         return _ok(
@@ -374,16 +654,25 @@ def net_crawl(args: dict, **kwargs: Any) -> str:
         )
     except Exception as exc:
         logger.exception("net_crawl failed")
-        return _err("internal", f"{type(exc).__name__}: {exc}")
+        return _err("internal", rt.safe_error(exc, params.url))
 
 
 # ------------------------------------------------------------------ net_status
-def net_status(args: dict, **kwargs: Any) -> str:
+@tools_plugin.tool(
+    toolset="netcrawler",
+    summary="Check, list, or cancel NetCrawler crawl jobs",
+)
+def net_status(ctx: ToolCall, params: NetStatusParams) -> str:
+    """Check, list or cancel crawl jobs.
+
+    action='status' (default) reports one job's progress and counters; 'list'
+    shows recent jobs; 'cancel' stops a running crawl.
+    """
+    rt = runtime_for(ctx.services)
     try:
-        action = str(args.get("action") or "status").lower()
-        job_id = str(args.get("job_id") or "").strip()
-        corpus = _corpus()
-        if action == "list":
+        job_id = params.job_id.strip()
+        corpus = rt.corpus()
+        if params.action == "list":
             items = [job.status_dict() for job in crawl_jobs.list_jobs()]
             if not items:
                 items = corpus.list_runs(limit=10)
@@ -395,7 +684,7 @@ def net_status(args: dict, **kwargs: Any) -> str:
                 "net_status needs a job_id (use action='list' to see recent jobs)",
                 jobs=recent or corpus.list_runs(limit=10),
             )
-        if action == "cancel":
+        if params.action == "cancel":
             job = crawl_jobs.get_job(job_id)
             if job is None:
                 return _err("not_found", f"no live job {job_id}")
@@ -404,202 +693,287 @@ def net_status(args: dict, **kwargs: Any) -> str:
         return _json({"ok": True, **crawl_jobs.job_status(corpus, job_id)})
     except Exception as exc:
         logger.exception("net_status failed")
-        return _err("internal", f"{type(exc).__name__}: {exc}")
+        return _err("internal", rt.safe_error(exc))
 
 
-# ------------------------------------------------------------------ net_extract
-def net_extract(args: dict, **kwargs: Any) -> str:
+# ----------------------------------------------------------------- net_extract
+@tools_plugin.tool(
+    toolset="netcrawler",
+    summary="Extract structured JSON/CSV records via CSS or XPath",
+)
+def net_extract(ctx: ToolCall, params: NetExtractParams) -> str:
+    """Extract structured records (JSON or CSV) from a page using CSS or XPath selectors.
+
+    Give an optional repeating 'item' container and a field map; each field may be a
+    selector string, or {selector|css|xpath, attr, all}. Reuses the recent HTML cache
+    when available unless refresh=true; otherwise fetches the page with the full
+    anti-bot ladder. Set resolve_urls=true to turn relative href/src attributes into
+    absolute URLs.
+    """
+    rt = runtime_for(ctx.services)
     try:
-        spec = args.get("spec")
+        spec = params.spec
         if not isinstance(spec, dict) or not (spec.get("fields") or spec.get("columns")):
-            return _err("bad_spec", "spec must include a 'fields' map, e.g. {\"fields\": {\"title\": \"h1\"}}")
+            return _err("bad_spec", 'spec must include a "fields" map, e.g. {"fields": {"title": "h1"}}')
 
-        html = str(args.get("html") or "")
-        source = str(args.get("url") or "")
-        corpus = _corpus()
-        url = normalize(args.get("url") or "")
+        html = params.html
+        source = params.url
+        corpus = rt.corpus()
+        url = normalize(params.url) if params.url else None
 
-        if not url and args.get("doc_id"):
-            doc = corpus.get_doc(doc_id=int(args["doc_id"]))
+        if not url and params.doc_id:
+            doc = corpus.get_doc(doc_id=params.doc_id)
             if not doc:
-                return _err("not_found", f"no corpus document {args['doc_id']}")
-            url = doc.get("url") or ""
-            source = url
+                return _err("not_found", f"no corpus document {params.doc_id}")
+            url = normalize(doc.get("url") or "")
+            source = url or (doc.get("url") or "")
 
+        from_cache = False
         if not html:
             if not url:
                 return _err("bad_args", "net_extract needs a url, doc_id or html")
-            settings = _settings()
-            ladder = _ladder(settings)
-            result = ladder.fetch(url, try_api=True)
-            if not result.ok:
-                return _json({
-                    "ok": False, "url": url, "blocked": result.blocked,
-                    "attempts": result.attempts,
-                    "error": {"code": "fetch_failed", "message": result.error or "fetch failed"},
-                })
-            html = result.text
-            source = result.final_url or url
+            if not params.refresh:
+                cached = rt.get_cached_html(url)
+                if cached:
+                    html = cached
+                    source = url
+                    from_cache = True
+            if not html:
+                if denied := rt.check_url(url):
+                    return _err("policy_denied", denied, url=url)
+                settings = rt.settings()
+                with rt.ladder(settings) as ladder:
+                    result = ladder.fetch(url, try_api=True, is_interrupted=lambda: ctx.interrupted)
+                if not result.ok:
+                    return _json({
+                        "ok": False,
+                        "url": url,
+                        "blocked": result.blocked,
+                        "attempts": result.attempts,
+                        "error": {
+                            "code": "fetch_failed",
+                            "message": rt.safe_error(result.error or "fetch failed", url),
+                        },
+                    })
+                html = result.text
+                source = result.final_url or url
+                if result.is_html and html:
+                    rt.cache_html(source, html)
 
-        records = extract_records(html, spec)
-        fmt = str(args.get("format") or "json").lower()
-        if fmt == "csv":
-            return _json({"ok": True, "source": source, "count": len(records),
-                          "format": "csv", "csv": records_to_csv(records)})
-        return _json({"ok": True, "source": source, "count": len(records),
-                      "format": "json", "records": records})
+        records = extract_records(html, spec, base_url=source, resolve_urls=params.resolve_urls)
+        if params.format == "csv":
+            return _ok(
+                source=source,
+                count=len(records),
+                format="csv",
+                cached=from_cache,
+                csv=records_to_csv(records),
+            )
+        return _ok(
+            source=source,
+            count=len(records),
+            format="json",
+            cached=from_cache,
+            records=records,
+        )
     except Exception as exc:
         logger.exception("net_extract failed")
-        return _err("internal", f"{type(exc).__name__}: {exc}")
+        return _err("internal", rt.safe_error(exc, params.url))
 
 
-# ------------------------------------------------------------------- net_corpus
-def net_corpus(args: dict, **kwargs: Any) -> str:
+# ------------------------------------------------------------------ net_corpus
+@tools_plugin.tool(
+    toolset="netcrawler",
+    summary="Search, inspect, export, delete, or prune the local corpus",
+)
+def net_corpus(ctx: ToolCall, params: NetCorpusParams) -> str:
+    """Query and manage the local crawl corpus (SQLite + FTS5).
+
+    action='search' runs a ranked full-text search with snippets; 'get' returns one
+    stored document; 'sites' lists crawled hosts; 'stats' shows totals; 'export'
+    writes markdown files for a site or the whole corpus; 'delete' removes a doc or
+    site; 'prune' trims oldest documents down to max_docs (or corpus_max_docs).
+    """
+    rt = runtime_for(ctx.services)
     try:
-        action = str(args.get("action") or "search").lower()
-        corpus = _corpus()
-        limit = max(1, min(int(args.get("limit") or 10), 200))
+        corpus = rt.corpus()
+        settings = rt.settings()
+        action = params.action
 
         if action == "stats":
             return _ok(stats=corpus.stats())
         if action == "sites":
-            return _ok(sites=corpus.list_sites()[:limit])
+            return _ok(sites=corpus.list_sites()[: params.limit])
         if action == "get":
             doc = None
-            if args.get("doc_id"):
-                doc = corpus.get_doc(doc_id=int(args["doc_id"]))
-            elif args.get("url"):
-                doc = corpus.get_doc(url=str(args["url"]))
+            if params.doc_id:
+                doc = corpus.get_doc(doc_id=params.doc_id)
+            elif params.url:
+                doc = corpus.get_doc(url=params.url)
             if not doc:
                 return _err("not_found", "no matching document in the corpus")
             doc.pop("links_json", None)
             doc["markdown"] = compact(doc.get("markdown") or "", 12000)
             doc["text"] = compact(doc.get("text") or "", 4000)
             return _ok(doc=doc)
+        if action == "delete":
+            if params.doc_id:
+                removed = corpus.delete_doc(doc_id=params.doc_id)
+                return _ok(deleted=removed, doc_id=params.doc_id)
+            if params.url:
+                removed = corpus.delete_doc(url=params.url)
+                return _ok(deleted=removed, url=params.url)
+            if params.site.strip():
+                removed = corpus.delete_site(params.site)
+                return _ok(deleted=removed, site=params.site.strip())
+            return _err("bad_args", "action=delete needs doc_id, url, or site")
+        if action == "prune":
+            cap = params.max_docs if params.max_docs is not None else settings.corpus_max_docs
+            removed = corpus.prune(cap)
+            corpus.optimize()
+            return _ok(pruned=removed, max_docs=cap, stats=corpus.stats())
         if action == "export":
-            out_dir = Path(args.get("path") or (settings_export_dir()))
+            out_dir = Path(params.path) if params.path else (settings.data_dir / "exports")
+            if denied := rt.check_write(out_dir):
+                return _err("policy_denied", denied, directory=str(out_dir))
             out_dir.mkdir(parents=True, exist_ok=True)
-            rows = corpus.export_docs(site=str(args.get("site") or ""), limit=limit * 50)
+            rows = corpus.export_docs(site=params.site, limit=params.limit * 50)
             written = 0
             for row in rows:
-                safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in (row.get("title") or "doc"))[:80]
+                safe = "".join(
+                    ch if ch.isalnum() or ch in "-_." else "_" for ch in (row.get("title") or "doc")
+                )[:80]
                 target = out_dir / f"{row['id']:06d}-{safe}.md"
                 body = f"# {row.get('title') or row.get('url')}\n\n{row.get('url')}\n\n{row.get('markdown') or ''}\n"
                 target.write_text(body, encoding="utf-8")
                 written += 1
             return _ok(exported=written, directory=str(out_dir))
         if action == "search":
-            query = str(args.get("query") or "").strip()
+            query = params.query.strip()
             if not query:
                 return _err("empty_query", "action=search needs a query")
-            rows = corpus.search(query, site=str(args.get("site") or ""), limit=limit)
+            rows = corpus.search(query, site=params.site, limit=params.limit)
             return _ok(query=query, count=len(rows), results=rows)
         return _err("bad_action", f"unknown action {action!r}")
     except Exception as exc:
         logger.exception("net_corpus failed")
-        return _err("internal", f"{type(exc).__name__}: {exc}")
+        return _err("internal", rt.safe_error(exc))
 
 
 # --------------------------------------------------------------------- net_api
-def _int_arg(value: Any, default: int, lo: int, hi: int) -> int:
-    try:
-        return max(lo, min(hi, int(value)))
-    except (TypeError, ValueError):
-        return default
+@tools_plugin.tool(
+    toolset="netcrawler",
+    summary="Discover and paginate a site's JSON/WordPress API",
+)
+def net_api(ctx: ToolCall, params: NetApiParams) -> str:
+    """Harvest a site's own JSON API instead of paging its HTML.
 
-
-def net_api(args: dict, **kwargs: Any) -> str:
+    Discovers the endpoint (WordPress /wp-json/, <link rel=api>, common /api roots,
+    or an explicit endpoint), follows pagination (page=, Link: rel=next, cursor, or
+    a next field), maps fields with dotted paths, and stores one corpus document per
+    record. On a WordPress site this turns an N-page crawl into roughly N/100 requests.
+    """
+    rt = runtime_for(ctx.services)
     try:
-        url = normalize(args.get("url") or "")
+        url = normalize(params.url)
         if not url:
             return _err("bad_url", "net_api needs an absolute http(s) url")
-        settings = _settings()
-        ladder = _ladder(settings)
+        if denied := rt.check_url(url):
+            return _err("policy_denied", denied, url=url)
 
-        kind = str(args.get("kind") or "auto").lower()
-        if kind not in ("auto", "wp", "json"):
-            kind = "auto"
-        per_page = _int_arg(args.get("per_page"), 100, 1, 100)
-        max_pages = _int_arg(args.get("max_pages"), 5, 1, 50)
-        max_items = _int_arg(args.get("max_items"), 200, 1, 5000)
-        items_path = str(args.get("items_path") or "").strip()
+        forced = normalize(params.endpoint) if params.endpoint else None
+        if forced and (denied := rt.check_url(forced)):
+            return _err("policy_denied", denied, url=forced)
 
-        forced = normalize(args.get("endpoint") or "")
-        if forced:
-            candidates = [api_mod.Endpoint(url=forced, kind="wp" if kind == "wp" else "json")]
-            attempts: list[dict] = [{"candidate": forced, "forced": True, "ok": True}]
+        settings = rt.settings()
+        items_path = params.items_path.strip()
+
+        with rt.ladder(settings) as ladder:
+            if forced:
+                candidates = [api_mod.Endpoint(url=forced, kind="wp" if params.kind == "wp" else "json")]
+                attempts: list[dict[str, Any]] = [{"candidate": forced, "forced": True, "ok": True}]
+            else:
+                candidates, attempts = api_mod.discover(ladder, url, params.kind)
+
+            chosen = None
+            for candidate in candidates:
+                if ctx.interrupted:
+                    return _err("interrupted", "net_api interrupted by user", url=url, attempts=attempts)
+                result = api_mod.probe(
+                    ladder, candidate, per_page=params.per_page, items_path=items_path
+                )
+                attempts.append({
+                    "candidate": candidate.url,
+                    "kind": candidate.kind,
+                    "ok": result.ok,
+                    "items_path": result.items_path,
+                    "sample_keys": sorted(result.sample)[:12] if result.sample else [],
+                    "total": result.total,
+                    "total_pages": result.total_pages,
+                    "error": result.error,
+                })
+                if result.ok:
+                    chosen = result
+                    break
+
+            if chosen is None:
+                return _json({
+                    "ok": False,
+                    "url": url,
+                    "attempts": attempts,
+                    "error": {
+                        "code": "no_api",
+                        "message": "no JSON record list found; fall back to net_fetch or net_crawl",
+                    },
+                })
+
+            endpoint = chosen.endpoint
+            allowed, crawl_delay = api_mod.robots_allow(ladder, endpoint.url)
+            if settings.respect_robots and not allowed:
+                return _json({
+                    "ok": False,
+                    "url": url,
+                    "endpoint": endpoint.url,
+                    "attempts": attempts,
+                    "error": {"code": "robots_disallowed", "message": "robots.txt disallows this path"},
+                })
+
+            start = endpoint.url
+            if endpoint.kind == "wp":
+                sep = "&" if "?" in start else "?"
+                start = f"{start}{sep}per_page={params.per_page}&page=1"
+
+            delay_s = max(crawl_delay, settings.request_delay_ms / 1000.0)
+            first_page = api_mod.PageResult(
+                url=start, items=chosen.items, next_url=chosen.next_url, status=200
+            )
+            pages, errors = api_mod.page_through(
+                ladder,
+                start,
+                max_pages=params.max_pages,
+                max_items=params.max_items,
+                per_page=params.per_page,
+                items_path=items_path or chosen.items_path,
+                delay_s=delay_s,
+                first=first_page,
+                is_interrupted=lambda: ctx.interrupted,
+            )
+
+        records = [item for page in pages for item in page.items][: params.max_items]
+        if params.fields:
+            fields = {str(k): str(v) for k, v in params.fields.items()}
         else:
-            candidates, attempts = api_mod.discover(ladder, url, kind)
-
-        chosen = None
-        for candidate in candidates:
-            result = api_mod.probe(ladder, candidate, per_page=per_page)
-            attempts.append({
-                "candidate": candidate.url,
-                "kind": candidate.kind,
-                "ok": result.ok,
-                "items_path": result.items_path,
-                "sample_keys": sorted(result.sample)[:12] if result.sample else [],
-                "total": result.total,
-                "total_pages": result.total_pages,
-                "error": result.error,
-            })
-            if result.ok:
-                chosen = result
-                break
-
-        if chosen is None:
-            return _json({
-                "ok": False,
-                "url": url,
-                "attempts": attempts,
-                "error": {
-                    "code": "no_api",
-                    "message": "no JSON record list found; fall back to net_fetch or net_crawl",
-                },
-            })
-
-        endpoint = chosen.endpoint
-        allowed, crawl_delay = api_mod.robots_allow(ladder, endpoint.url)
-        if settings.respect_robots and not allowed:
-            return _json({
-                "ok": False,
-                "url": url,
-                "endpoint": endpoint.url,
-                "attempts": attempts,
-                "error": {"code": "robots_disallowed", "message": "robots.txt disallows this path"},
-            })
-
-        start = endpoint.url
-        if endpoint.kind == "wp":
-            sep = "&" if "?" in start else "?"
-            start = f"{start}{sep}per_page={per_page}&page=1"
-
-        delay_s = max(crawl_delay, settings.request_delay_ms / 1000.0)
-        first_page = api_mod.PageResult(url=start, items=chosen.items, next_url=chosen.next_url, status=200)
-        pages, errors = api_mod.page_through(
-            ladder,
-            start,
-            max_pages=max_pages,
-            max_items=max_items,
-            per_page=per_page,
-            items_path=items_path,
-            delay_s=delay_s,
-            first=first_page,
-        )
-
-        records = [item for page in pages for item in page.items][:max_items]
-        fields = args.get("fields")
-        if not isinstance(fields, dict) or not fields:
-            fields = dict(api_mod.WP_FIELDS) if endpoint.kind == "wp" else api_mod.auto_fields(chosen.sample)
-        else:
-            fields = {str(k): str(v) for k, v in fields.items()}
+            fields = (
+                dict(api_mod.WP_FIELDS)
+                if endpoint.kind == "wp"
+                else api_mod.auto_fields(chosen.sample)
+            )
 
         stored = 0
         new_docs = 0
-        sample: list[dict] = []
-        if args.get("store", True) is not False:
-            corpus = _corpus()
+        sample: list[dict[str, Any]] = []
+        if params.store:
+            corpus = rt.corpus()
             for index, record in enumerate(records):
                 mapped = api_mod.map_record(record, fields)
                 if len(sample) < 3:
@@ -608,6 +982,8 @@ def net_api(args: dict, **kwargs: Any) -> str:
                 stored += 1
                 if outcome.get("new"):
                     new_docs += 1
+            if stored:
+                _maybe_prune(rt, settings)
         else:
             for record in records[:3]:
                 sample.append(api_mod.map_record(record, fields))
@@ -632,30 +1008,43 @@ def net_api(args: dict, **kwargs: Any) -> str:
         )
     except Exception as exc:
         logger.exception("net_api failed")
-        return _err("internal", f"{type(exc).__name__}: {exc}")
-
-
-def settings_export_dir() -> str:
-    return str(_settings().data_dir / "exports")
+        return _err("internal", rt.safe_error(exc, params.url))
 
 
 # ---------------------------------------------------------------- pack browser
-def net_browse(args: dict, **kwargs: Any) -> str:
-    """Render a page in the pack browser (own profile, optional session) and store it."""
+@tools_plugin.tool(
+    toolset="netcrawler",
+    summary="Render a page in the pack browser with session & flow capture",
+)
+def net_browse(ctx: ToolCall, params: NetBrowseParams) -> str:
+    """Render a page in a real Chrome the browser-pack owns, then store it in the corpus.
+
+    Unlike net_fetch this browser has its own profile and devtools socket, so you can
+    (a) render JavaScript-heavy pages the HTTP rung cannot read, (b) render AS a stored
+    session by passing session=<id> so a logged-in view comes back without a human
+    logging in, and (c) get the page's network traffic listed with a capture_id that
+    net_replay can re-issue. Use net_session first to capture or list sessions.
+    """
+    rt = runtime_for(ctx.services)
     try:
-        url = normalize(args.get("url") or "")
+        url = normalize(params.url)
         if not url:
             return _err("bad_url", "net_browse needs an absolute http(s) url")
-        ready, reason = pack_mod.available()
+        if denied := rt.check_url(url):
+            return _err("policy_denied", denied, url=url)
+
+        settings = rt.settings()
+        ready, reason = pack_mod.available(settings.pack_home)
         if not ready:
             return _err("pack_unavailable", reason)
-        headless = args.get("headless")
+
         payload = pack_mod.render(
             url,
-            session=str(args.get("session") or ""),
-            headless=True if headless is None else bool(headless),
-            max_flows=_int_arg(args.get("max_flows"), 120, 5, 800),
-            timeout_s=float(args.get("timeout_s") or 90),
+            session=params.session,
+            headless=params.headless,
+            max_flows=params.max_flows,
+            timeout_s=params.timeout_s,
+            pack_home_dir=settings.pack_home,
         )
         if not payload.get("ok"):
             return _json({"ok": False, "url": url, "error": payload.get("error")})
@@ -663,9 +1052,15 @@ def net_browse(args: dict, **kwargs: Any) -> str:
         html = payload.get("html") or ""
         text = payload.get("text") or ""
         status = int(payload.get("status") or 0)
+        final_url = payload.get("final_url") or url
+        if html:
+            rt.cache_html(url, html)
+            if final_url != url:
+                rt.cache_html(final_url, html)
+
         result = FetchResult(
             url=url,
-            final_url=payload.get("final_url") or url,
+            final_url=final_url,
             status=status,
             ok=200 <= status < 400,
             content=html.encode("utf-8", errors="replace"),
@@ -675,13 +1070,14 @@ def net_browse(args: dict, **kwargs: Any) -> str:
             method="pack-browser",
             provenance="live",
         )
-        doc = extract_document(result, query=str(args.get("query") or ""))
+        doc = extract_document(result, query=params.query)
         if text:
-            doc["text"] = text          # what a reader sees, not raw markup
+            doc["text"] = text
         saved_id = 0
-        if args.get("save", True) is not False:
-            saved_id = _corpus().upsert_doc(doc).get("id", 0)
-        max_chars = _int_arg(args.get("max_chars"), 12000, 500, 60000)
+        if params.save:
+            saved_id = rt.corpus().upsert_doc(doc).get("id", 0)
+            _maybe_prune(rt, settings)
+
         return _ok(
             url=url,
             final_url=doc.get("final_url"),
@@ -693,173 +1089,222 @@ def net_browse(args: dict, **kwargs: Any) -> str:
             flows=payload.get("flows") or [],
             words=doc.get("words"),
             doc_id=saved_id,
-            markdown=compact(text or doc.get("text") or "", max_chars),
+            markdown=compact(text or doc.get("text") or "", params.max_chars),
         )
     except Exception as exc:
         logger.exception("net_browse failed")
-        return _err("internal", f"{type(exc).__name__}: {exc}")
+        return _err("internal", rt.safe_error(exc, params.url))
 
 
-def net_session(args: dict, **kwargs: Any) -> str:
-    """Capture, list, inspect or fork a browser session (cookies + DOM + IndexedDB)."""
+@tools_plugin.tool(
+    toolset="netcrawler",
+    summary="Capture, list, inspect, fork, or trace pack browser sessions",
+)
+def net_session(ctx: ToolCall, params: NetSessionParams) -> str:
+    """Work with browser sessions as artifacts.
+
+    A session is one hashed file carrying cookies, DOM storage and IndexedDB, plus
+    an explicit list of the planes it could not carry. action='capture' freezes a live
+    (public) page visit; 'list' shows the store; 'show' inspects one; 'fork' applies
+    one to a fresh empty profile and reports what landed; 'lineage' shows provenance.
+    """
+    rt = runtime_for(ctx.services)
     try:
-        ready, reason = pack_mod.available()
+        settings = rt.settings()
+        ready, reason = pack_mod.available(settings.pack_home)
         if not ready:
             return _err("pack_unavailable", reason)
-        action = str(args.get("action") or "list").lower()
+
+        action = params.action
         if action == "list":
-            payload = pack_mod.session_list()
+            payload = pack_mod.session_list(pack_home_dir=settings.pack_home)
         elif action == "capture":
-            url = normalize(args.get("url") or "")
+            url = normalize(params.url)
             if not url:
                 return _err("bad_url", "action=capture needs a url")
+            if denied := rt.check_url(url):
+                return _err("policy_denied", denied, url=url)
             payload = pack_mod.session_capture(
-                url, label=str(args.get("label") or ""),
-                wait_s=float(args.get("wait_s") or 3))
+                url, label=params.label, wait_s=params.wait_s, pack_home_dir=settings.pack_home
+            )
         elif action == "show":
-            payload = pack_mod.session_show(str(args.get("id") or ""))
+            payload = pack_mod.session_show(params.id, pack_home_dir=settings.pack_home)
         elif action == "fork":
-            payload = pack_mod.session_fork(
-                str(args.get("id") or ""), normalize(args.get("url") or ""))
+            url = normalize(params.url) if params.url else ""
+            if url and (denied := rt.check_url(url)):
+                return _err("policy_denied", denied, url=url)
+            payload = pack_mod.session_fork(params.id, url or "", pack_home_dir=settings.pack_home)
         elif action == "lineage":
-            payload = pack_mod.session_lineage(str(args.get("id") or ""))
+            payload = pack_mod.session_lineage(params.id, pack_home_dir=settings.pack_home)
         else:
             return _err("bad_action", f"unknown action {action!r}")
+
         if not payload.get("ok"):
             return _json({"ok": False, "action": action, "error": payload.get("error")})
-        payload["note"] = ("a session is one file; pass its id as net_browse(session=...) "
-                           "to render as that identity")
+        payload["note"] = (
+            "a session is one file; pass its id as net_browse(session=...) "
+            "to render as that identity"
+        )
         return _json(payload)
     except Exception as exc:
         logger.exception("net_session failed")
-        return _err("internal", f"{type(exc).__name__}: {exc}")
+        return _err("internal", rt.safe_error(exc, params.url))
 
 
-def net_replay(args: dict, **kwargs: Any) -> str:
-    """Re-issue a captured request with one variable changed, then diff the answers."""
+@tools_plugin.tool(
+    toolset="netcrawler",
+    summary="Replay and diff captured HTTP requests with mutations",
+)
+def net_replay(ctx: ToolCall, params: NetReplayParams) -> str:
+    """The bisect primitive: re-issue a request with one variable changed and diff the answers.
+
+    Seed from a net_browse capture (capture_id + flow index) or give a url and headers
+    directly, then mutate a header, header ORDER, cookie set or body. action='diff'
+    compares two recorded replays field by field.
+    """
+    rt = runtime_for(ctx.services)
     try:
-        ready, reason = pack_mod.available()
+        settings = rt.settings()
+        ready, reason = pack_mod.available(settings.pack_home)
         if not ready:
             return _err("pack_unavailable", reason)
-        action = str(args.get("action") or "send").lower()
+
+        action = params.action
         if action == "diff":
-            payload = pack_mod.replay_diff(int(args.get("a") or 0), int(args.get("b") or 0))
+            payload = pack_mod.replay_diff(
+                int(params.a or 0), int(params.b or 0), pack_home_dir=settings.pack_home
+            )
         elif action == "send":
-            headers = args.get("headers") or []
+            url = normalize(params.url) if params.url else ""
+            if url and (denied := rt.check_url(url)):
+                return _err("policy_denied", denied, url=url)
+            if params.change_url:
+                mutated_url = normalize(params.change_url) or params.change_url
+                if denied := rt.check_url(mutated_url):
+                    return _err("policy_denied", denied, url=mutated_url)
+
             payload = pack_mod.replay_send(
-                capture_id=args.get("capture_id"),
-                flow=int(args.get("flow") or 0),
-                url=normalize(args.get("url") or "") if args.get("url") else "",
-                method=str(args.get("method") or "GET"),
-                headers=[list(h) for h in headers],
-                body=args.get("body"),
+                pack_home_dir=settings.pack_home,
+                capture_id=params.capture_id,
+                flow=params.flow,
+                url=url or "",
+                method=params.method,
+                headers=[list(h) for h in (params.headers or [])],
+                body=params.body,
                 mutations={
-                    "method": args.get("change_method"),
-                    "url": args.get("change_url"),
-                    "set_headers": args.get("set_headers"),
-                    "drop_headers": args.get("drop_headers"),
-                    "header_order": args.get("header_order"),
-                    "body": args.get("change_body"),
-                    "body_replace": args.get("body_replace"),
+                    "method": params.change_method,
+                    "url": params.change_url,
+                    "set_headers": params.set_headers,
+                    "drop_headers": params.drop_headers,
+                    "header_order": params.header_order,
+                    "body": params.change_body,
+                    "body_replace": params.body_replace,
                 },
-                label=str(args.get("label") or ""),
-                timeout_s=float(args.get("timeout_s") or 30),
+                label=params.label,
+                timeout_s=params.timeout_s,
             )
         else:
             return _err("bad_action", f"unknown action {action!r}")
+
         if not payload.get("ok"):
             return _json({"ok": False, "action": action, "error": payload.get("error")})
         return _json(payload)
     except Exception as exc:
         logger.exception("net_replay failed")
-        return _err("internal", f"{type(exc).__name__}: {exc}")
+        return _err("internal", rt.safe_error(exc, params.url))
 
 
 # -------------------------------------------------------------------- net_probe
-def _header_pairs(values: Any) -> dict[str, str]:
+def _header_pairs(values: list[str] | None) -> dict[str, str]:
     out: dict[str, str] = {}
     for item in values or []:
-        if isinstance(item, (list, tuple)) and len(item) == 2:
-            out[str(item[0])] = str(item[1])
-        elif isinstance(item, str) and ":" in item:
+        if ":" in item:
             name, _, value = item.partition(":")
             if name.strip():
                 out[name.strip()] = value.strip()
     return out
 
 
-def net_probe(args: dict, **kwargs: Any) -> str:
-    try:
-        mode = str(args.get("mode") or "matrix").lower()
-        settings = _settings()
-        client = HttpClient(settings)
-        headers = _header_pairs(args.get("headers"))
-        referer = str(args.get("referer") or "")
+@tools_plugin.tool(
+    toolset="netcrawler",
+    summary="Probe URL matrices, harvest JS API endpoints, or inspect JWTs",
+)
+def net_probe(ctx: ToolCall, params: NetProbeParams) -> str:
+    """Recon on a site's edges — URL variant matrices, JS bundle endpoint harvesting, and JWT inspection.
 
-        if mode == "matrix":
+    mode='matrix' issues a ranged GET (or HEAD) against N URL variants (base + paths,
+    or a {value} template) and returns a status/size/type/redirect table.
+    mode='endpoints' pulls the page's script bundles and mines them for API paths.
+    mode='jwt' decodes a token (alg, claims, expiry) and optionally tests an HS256
+    signature against a wordlist.
+    """
+    rt = runtime_for(ctx.services)
+    try:
+        settings = rt.settings()
+        headers = _header_pairs(params.headers)
+        referer = params.referer
+
+        if params.mode == "matrix":
             urls = probe_mod.build_variants(
-                str(args.get("url") or ""),
-                paths=args.get("paths") or [],
-                template=args.get("template") or "",
-                values=args.get("values") or [],
+                params.url,
+                paths=params.paths or [],
+                template=params.template,
+                values=params.values or [],
             )
             if not urls:
                 return _err("bad_args", "matrix needs url+paths, or template+values")
             if len(urls) > 200:
                 urls = urls[:200]
-            range_bytes = _int_arg(args.get("range_bytes"), 1024, 0, 65536)
-            follow = args.get("follow")
-            follow = True if follow is None else bool(follow)
-            rows = probe_mod.probe_matrix(
-                client, urls, headers=headers, referer=referer,
-                range_bytes=range_bytes, follow=follow,
-            )
+            for target in urls:
+                if denied := rt.check_url(target):
+                    return _err("policy_denied", denied, url=target)
+            with HttpClient(settings) as client:
+                rows = probe_mod.probe_matrix(
+                    client,
+                    urls,
+                    headers=headers,
+                    referer=referer,
+                    range_bytes=params.range_bytes,
+                    follow=params.follow,
+                    method=params.method,
+                    is_interrupted=lambda: ctx.interrupted,
+                )
             counts: dict[str, int] = {}
             for row in rows:
                 key = str(row.get("status", 0))
                 counts[key] = counts.get(key, 0) + 1
             return _ok(mode="matrix", count=len(rows), status_counts=counts, rows=rows)
 
-        if mode == "endpoints":
-            url = normalize(str(args.get("url") or ""))
+        if params.mode == "endpoints":
+            url = normalize(params.url)
             if not url:
                 return _err("bad_url", "endpoints needs a page url")
-            payload = probe_mod.harvest(
-                client, url,
-                max_scripts=_int_arg(args.get("max_scripts"), 25, 1, 60),
-                referer=referer, headers=headers,
-            )
+            if denied := rt.check_url(url):
+                return _err("policy_denied", denied, url=url)
+            with HttpClient(settings) as client:
+                payload = probe_mod.harvest(
+                    client,
+                    url,
+                    max_scripts=params.max_scripts,
+                    referer=referer,
+                    headers=headers,
+                    is_interrupted=lambda: ctx.interrupted,
+                )
             payload["ok"] = True
             payload["mode"] = "endpoints"
             return _json(payload)
 
-        if mode == "jwt":
-            token = str(args.get("token") or "").strip()
+        if params.mode == "jwt":
+            token = params.token.strip()
             if not token:
                 return _err("bad_args", "jwt needs a token")
             decoded = probe_mod.decode_jwt(token)
             decoded["mode"] = "jwt"
-            words = args.get("wordlist") or []
-            if words and decoded.get("ok"):
-                decoded["crack"] = probe_mod.crack_hs256(token, words)
+            if params.wordlist and decoded.get("ok"):
+                decoded["crack"] = probe_mod.crack_hs256(token, params.wordlist)
             return _json(decoded)
 
-        return _err("bad_mode", f"unknown mode {mode!r}; use matrix, endpoints or jwt")
+        return _err("bad_mode", f"unknown mode {params.mode!r}; use matrix, endpoints or jwt")
     except Exception as exc:
         logger.exception("net_probe failed")
-        return _err("internal", f"{type(exc).__name__}: {exc}")
-
-
-TOOLS = [
-    (schemas.NET_SEARCH["name"], schemas.NET_SEARCH, net_search),
-    (schemas.NET_FETCH["name"], schemas.NET_FETCH, net_fetch),
-    (schemas.NET_CRAWL["name"], schemas.NET_CRAWL, net_crawl),
-    (schemas.NET_STATUS["name"], schemas.NET_STATUS, net_status),
-    (schemas.NET_EXTRACT["name"], schemas.NET_EXTRACT, net_extract),
-    (schemas.NET_CORPUS["name"], schemas.NET_CORPUS, net_corpus),
-    (schemas.NET_API["name"], schemas.NET_API, net_api),
-    (schemas.NET_BROWSE["name"], schemas.NET_BROWSE, net_browse),
-    (schemas.NET_SESSION["name"], schemas.NET_SESSION, net_session),
-    (schemas.NET_REPLAY["name"], schemas.NET_REPLAY, net_replay),
-    (schemas.NET_PROBE["name"], schemas.NET_PROBE, net_probe),
-]
+        return _err("internal", rt.safe_error(exc, params.url))

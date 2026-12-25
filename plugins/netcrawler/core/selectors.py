@@ -28,6 +28,7 @@ import json
 import logging
 import re
 from typing import Any, Optional
+from urllib.parse import urljoin
 
 from lxml import etree, html as lhtml
 
@@ -164,20 +165,33 @@ def _select(node, selector: str) -> list[Any]:
         return []
     if selector.startswith(("xpath:", "/", "//", "./")):
         expr = selector[6:] if selector.startswith("xpath:") else selector
+        target = node
+        if not hasattr(target, "xpath"):
+            raw_html = getattr(target, "html", None)
+            if callable(raw_html):
+                raw_html = raw_html()
+            if isinstance(raw_html, str) and raw_html:
+                target = _parse(raw_html)
+            else:
+                return []
+        if target is None:
+            return []
         try:
-            return node.xpath(expr)
+            return target.xpath(expr)
         except Exception:
             return []
     return _select_css(node, selector)
 
 
-def _field_value(node, spec: Any, multiple: bool) -> Any:
+def _field_value(node, spec: Any, multiple: bool, *, base_url: str = "") -> Any:
     if isinstance(spec, str):
         selector, attr, take_all = spec, "", multiple
     elif isinstance(spec, dict):
-        selector = str(spec.get("selector") or spec.get("css") or spec.get("xpath") or "")
-        if selector and not selector.startswith(("/", "//", "xpath:")) and spec.get("xpath"):
-            selector = "xpath:" + str(spec.get("selector"))
+        if spec.get("xpath"):
+            raw_xpath = str(spec["xpath"]).strip()
+            selector = raw_xpath if raw_xpath.startswith(("xpath:", "/", "//", "./")) else f"xpath:{raw_xpath}"
+        else:
+            selector = str(spec.get("selector") or spec.get("css") or "")
         attr = str(spec.get("attr") or "")
         take_all = bool(spec.get("all")) or multiple
     else:
@@ -189,18 +203,27 @@ def _field_value(node, spec: Any, multiple: bool) -> Any:
     values: list[str] = []
     for candidate in nodes:
         if isinstance(candidate, str):
-            values.append(_clean(candidate))
+            val = _clean(candidate)
         elif attr:
-            values.append(_node_attr(candidate, attr))
+            val = _node_attr(candidate, attr)
         else:
-            values.append(_node_text(candidate))
-    values = [v for v in values if v]
+            val = _node_text(candidate)
+        if val and base_url and attr.lower() in ("href", "src"):
+            val = urljoin(base_url, val)
+        if val:
+            values.append(val)
     if take_all:
         return values
     return values[0] if values else ""
 
 
-def extract_records(html: str, spec: dict[str, Any]) -> list[dict[str, Any]]:
+def extract_records(
+    html: str,
+    spec: dict[str, Any],
+    *,
+    base_url: str = "",
+    resolve_urls: bool = False,
+) -> list[dict[str, Any]]:
     """Apply a spec to one document and return records."""
     root = _parse(html)
     if root is None:
@@ -210,6 +233,7 @@ def extract_records(html: str, spec: dict[str, Any]) -> list[dict[str, Any]]:
         return []
     item_selector = str(spec.get("item") or spec.get("row") or "").strip()
     limit = int(spec.get("limit") or 0) or 0
+    effective_base = base_url if resolve_urls else ""
 
     containers = _select(root, item_selector) if item_selector else [root]
     if not containers and item_selector:
@@ -222,7 +246,7 @@ def extract_records(html: str, spec: dict[str, Any]) -> list[dict[str, Any]]:
         record: dict[str, Any] = {}
         for name, field_spec in fields.items():
             multiple = bool(isinstance(field_spec, dict) and field_spec.get("all"))
-            record[name] = _field_value(node, field_spec, multiple)
+            record[name] = _field_value(node, field_spec, multiple, base_url=effective_base)
         if any(v for v in record.values()):
             records.append(record)
         if limit and len(records) >= limit:

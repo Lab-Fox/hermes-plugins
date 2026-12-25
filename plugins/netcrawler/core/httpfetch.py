@@ -179,12 +179,13 @@ class RateLimiter:
 
 
 class HttpClient:
-    """curl_cffi session with a per-host cookie jar for clearance replay."""
+    """curl_cffi session pool (one session per thread) with clearance replay."""
 
     def __init__(self, settings: Settings, clearances: Optional[dict[str, dict[str, str]]] = None) -> None:
         self.settings = settings
         self.clearances = clearances if clearances is not None else {}
-        self._session: Any = None
+        self._local = threading.local()
+        self._sessions: list[Any] = []
         self._lock = threading.Lock()
 
     # -- session ------------------------------------------------------------
@@ -204,6 +205,7 @@ class HttpClient:
             kwargs["proxies"] = {"http": self.settings.proxy, "https": self.settings.proxy}
         session = crequests.Session(**kwargs)
         session.headers.update({
+            "User-Agent": self.settings.user_agent,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
             "Cache-Control": "no-cache",
@@ -213,15 +215,36 @@ class HttpClient:
 
     @property
     def session(self) -> Any:
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = self._build()
+            self._local.session = sess
+            with self._lock:
+                self._sessions.append(sess)
+        return sess
+
+    def close(self) -> None:
         with self._lock:
-            if self._session is None:
-                self._session = self._build()
-            return self._session
+            sessions = list(self._sessions)
+            self._sessions.clear()
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
+        self._local.session = None
+
+    def __enter__(self) -> "HttpClient":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
 
     # -- clearance ----------------------------------------------------------
     def apply_clearance(self, host: str) -> bool:
         """Install stored clearance cookies for a host. Returns True when applied."""
-        cookies = self.clearances.get(host)
+        with self._lock:
+            cookies = dict(self.clearances.get(host) or {})
         if not cookies:
             return False
         try:
@@ -235,7 +258,8 @@ class HttpClient:
 
     def store_clearance(self, host: str, cookies: dict[str, str]) -> None:
         if cookies:
-            self.clearances[host] = dict(cookies)
+            with self._lock:
+                self.clearances[host] = dict(cookies)
 
     # -- fetch --------------------------------------------------------------
     def get(self, url: str, *, referer: str = "") -> FetchResult:

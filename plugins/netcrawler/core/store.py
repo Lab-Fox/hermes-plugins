@@ -18,14 +18,13 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from .urlutil import host_of, url_key
 
 logger = logging.getLogger("netcrawler.store")
 
 SCHEMA = """
-PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA foreign_keys=ON;
 
@@ -153,9 +152,15 @@ def _unsigned64(value: Any) -> int:
 class Corpus:
     """Thread-safe wrapper over one SQLite corpus file."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        configure_conn: Optional[Callable[[sqlite3.Connection], Any]] = None,
+    ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._configure_conn = configure_conn
         self._local = threading.local()
         self._init_lock = threading.Lock()
         self._ready = False
@@ -172,6 +177,15 @@ class Corpus:
             conn = sqlite3.connect(str(self.path), timeout=30.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=30000")
+            if self._configure_conn is not None:
+                try:
+                    self._configure_conn(conn)
+                except Exception as exc:
+                    logger.debug("configure_conn fallback (%s); using WAL", exc)
+                    conn.execute("PRAGMA journal_mode=WAL")
+            else:
+                conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
             self._local.conn = conn
             with self._conns_lock:
                 self._conns.append(conn)
@@ -398,6 +412,11 @@ class Corpus:
             "db_path": str(self.path),
         }
 
+    def _recount_sites(self) -> None:
+        conn = self.conn
+        conn.execute("UPDATE sites SET docs=(SELECT COUNT(*) FROM docs WHERE site_id=sites.id)")
+        conn.execute("DELETE FROM sites WHERE docs=0")
+
     def prune(self, max_docs: int) -> int:
         if max_docs <= 0:
             return 0
@@ -411,8 +430,50 @@ class Corpus:
         ).fetchall()]
         if ids:
             conn.executemany("DELETE FROM docs WHERE id=?", [(i,) for i in ids])
+            self._recount_sites()
             conn.commit()
         return len(ids)
+
+    def delete_doc(self, *, doc_id: Optional[int] = None, url: Optional[str] = None) -> int:
+        """Delete one document by id or url. Returns rows deleted (0 or 1)."""
+        conn = self.conn
+        if doc_id:
+            cur = conn.execute("DELETE FROM docs WHERE id=?", (int(doc_id),))
+        elif url:
+            cur = conn.execute("DELETE FROM docs WHERE url_key=?", (url_key(url),))
+        else:
+            return 0
+        deleted = int(cur.rowcount or 0)
+        if deleted:
+            self._recount_sites()
+            conn.commit()
+        return deleted
+
+    def delete_site(self, site: str) -> int:
+        """Delete all documents belonging to hosts matching *site*. Returns docs deleted."""
+        pattern = (site or "").strip().lower()
+        if not pattern:
+            return 0
+        conn = self.conn
+        rows = conn.execute(
+            "SELECT id FROM sites WHERE host=? OR host LIKE ?", (pattern, f"%{pattern}%")
+        ).fetchall()
+        if not rows:
+            return 0
+        site_ids = [int(r["id"]) for r in rows]
+        placeholders = ",".join("?" for _ in site_ids)
+        cur = conn.execute(f"DELETE FROM docs WHERE site_id IN ({placeholders})", site_ids)
+        deleted = int(cur.rowcount or 0)
+        self._recount_sites()
+        conn.commit()
+        return deleted
+
+    def optimize(self) -> None:
+        """Run lightweight SQLite query-planner optimization."""
+        try:
+            self.conn.execute("PRAGMA optimize")
+        except Exception as exc:
+            logger.debug("corpus optimize skipped: %s", exc)
 
     # ------------------------------------------------------------------- runs
     def save_run(self, run_id: str, seed: str, opts: dict[str, Any], status: str = "running") -> None:

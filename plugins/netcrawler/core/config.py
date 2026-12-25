@@ -31,6 +31,7 @@ DEFAULTS: dict[str, Any] = {
     "timeout_s": 30,
     "corpus_max_docs": 100_000,
     "proxy": "",
+    "pack_home": "",
     "max_page_bytes": 8_000_000,
 }
 
@@ -68,6 +69,7 @@ class Settings:
     timeout_s: int = 30
     corpus_max_docs: int = 100_000
     proxy: str = ""
+    pack_home: str = ""
     max_page_bytes: int = 8_000_000
     user_agent: str = CHROME_UA
     extra: dict[str, Any] = field(default_factory=dict)
@@ -101,6 +103,7 @@ class Settings:
             timeout_s=_as_int(merged.get("timeout_s"), 30, 5, 180),
             corpus_max_docs=_as_int(merged.get("corpus_max_docs"), 100_000, 100, 5_000_000),
             proxy=str(merged.get("proxy") or "").strip(),
+            pack_home=str(merged.get("pack_home") or "").strip(),
             max_page_bytes=_as_int(merged.get("max_page_bytes"), 8_000_000, 10_000, 200_000_000),
             user_agent=str(merged.get("user_agent") or CHROME_UA),
             extra={k: v for k, v in merged.items() if k not in DEFAULTS},

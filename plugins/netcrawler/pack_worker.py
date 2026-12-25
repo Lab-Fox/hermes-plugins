@@ -17,11 +17,23 @@ from __future__ import annotations
 import json
 import os
 import random
+import shutil
 import sys
 import time
 import traceback
 
-PACK_HOME = os.environ.get("NETCRAWLER_PACK_HOME") or r"D:\Hermes\browser-pack"
+
+def _resolve_pack_home() -> str:
+    env_home = (os.environ.get("NETCRAWLER_PACK_HOME") or "").strip()
+    if env_home:
+        return env_home
+    for candidate in (r"S:\Hermes\browser-pack", r"D:\Hermes\browser-pack"):
+        if os.path.isdir(candidate):
+            return candidate
+    return r"S:\Hermes\browser-pack"
+
+
+PACK_HOME = _resolve_pack_home()
 if PACK_HOME not in sys.path:
     sys.path.insert(0, PACK_HOME)
 
@@ -48,7 +60,7 @@ def _profile(tag="plugin"):
     return path
 
 
-def _close(proc, version):
+def _close(proc, version, profile_dir=""):
     try:
         pack_session.close_browser(proc, version)
     except Exception:
@@ -56,6 +68,8 @@ def _close(proc, version):
             proc.kill()
         except Exception:
             pass
+    if profile_dir:
+        shutil.rmtree(profile_dir, ignore_errors=True)
 
 
 def _apply_session(cdp, bundle):
@@ -127,7 +141,7 @@ def op_render(request):
         except Exception:
             capture_id = 0
     finally:
-        _close(proc, version)
+        _close(proc, version, profile)
 
     return {
         "ok": True,
@@ -188,7 +202,7 @@ def op_session_capture(request):
         cdp.pump(max(0.0, min(wait_s, 60.0)))
         bundle = pack_session.capture(cdp, url, label=label)
     finally:
-        _close(proc, version)
+        _close(proc, version, profile)
     pack_session.save(bundle)
     return {
         "ok": True,
@@ -244,7 +258,7 @@ def op_session_fork(request):
         final_url = cdp.call("Runtime.evaluate", expression="location.href",
                              returnByValue=True).get("result", {}).get("value") or ""
     finally:
-        _close(proc, version)
+        _close(proc, version, profile)
     return {
         "ok": True,
         "id": bundle.short,

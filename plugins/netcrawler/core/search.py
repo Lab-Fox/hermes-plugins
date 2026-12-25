@@ -63,21 +63,39 @@ class Hit:
 
 
 # --------------------------------------------------------------------- helpers
-def _session():
+class _EngineBlocked(RuntimeError):
+    """Raised when an engine explicitly rate-limits or serves a CAPTCHA."""
+
+
+def _session(settings: Optional[Settings] = None):
     from curl_cffi import requests as crequests
 
-    session = crequests.Session(impersonate="chrome", timeout=20, allow_redirects=True)
+    timeout = min(20, max(5, int(settings.timeout_s))) if settings else 20
+    kwargs: dict[str, Any] = {
+        "impersonate": "chrome",
+        "timeout": timeout,
+        "allow_redirects": True,
+    }
+    if settings and settings.proxy:
+        kwargs["proxies"] = {"http": settings.proxy, "https": settings.proxy}
+    session = crequests.Session(**kwargs)
     session.headers.update({
+        "User-Agent": settings.user_agent if settings else CHROME_UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     })
     return session
 
 
-def _get(url: str, *, headers: Optional[dict[str, str]] = None,
-         session: Any = None) -> tuple[int, str]:
+def _get(
+    url: str,
+    *,
+    headers: Optional[dict[str, str]] = None,
+    session: Any = None,
+    settings: Optional[Settings] = None,
+) -> tuple[int, str]:
     own = session is None
-    session = session or _session()
+    session = session or _session(settings)
     try:
         response = session.get(url, headers=headers or {})
         return int(response.status_code or 0), response.text or ""
@@ -92,13 +110,22 @@ def _get(url: str, *, headers: Optional[dict[str, str]] = None,
                 pass
 
 
+def _parse_html(text: str):
+    if not (text or "").strip():
+        return None
+    try:
+        return lhtml.fromstring(text)
+    except Exception:
+        return None
+
+
 def _looks_blocked(text: str) -> bool:
     low = (text or "")[:40000].lower()
     return any(marker in low for marker in CAPTCHA_MARKERS) and len(low) < 200_000
 
 
 def _unwrap(href: str) -> str:
-    """Resolve DuckDuckGo/Bing click-redirect wrappers to the real target."""
+    """Resolve DuckDuckGo/Bing/Yahoo click-redirect wrappers to the real target."""
     if not href:
         return ""
     if href.startswith("//"):
@@ -121,6 +148,13 @@ def _unwrap(href: str) -> str:
                 return base64.urlsafe_b64decode(u).decode("utf-8", "replace")
         except Exception:
             pass
+    if "search.yahoo.com" in lower and "/ru=" in lower:
+        match = re.search(r"/RU=([^/]+)/R[KT]=", href, re.I)
+        if match:
+            try:
+                return unquote(match.group(1))
+            except Exception:
+                pass
     return href
 
 
@@ -185,25 +219,54 @@ class Engine:
     kind = "web"
     needs: tuple[str, ...] = ()
 
-    def available(self) -> bool:
-        return all(os.getenv(var) for var in self.needs)
+    def _secret(self, name: str, secret_getter: Optional[Callable[[str], Optional[str]]] = None) -> str:
+        if secret_getter is not None:
+            try:
+                val = secret_getter(name)
+                if val:
+                    return str(val).strip()
+            except Exception:
+                pass
+        return (os.getenv(name) or "").strip()
 
-    def search(self, query: str, limit: int, session: Any = None) -> list[Hit]:  # pragma: no cover
+    def available(self, secret_getter: Optional[Callable[[str], Optional[str]]] = None) -> bool:
+        return all(self._secret(var, secret_getter) for var in self.needs)
+
+    def search(
+        self,
+        query: str,
+        limit: int,
+        session: Any = None,
+        secret_getter: Optional[Callable[[str], Optional[str]]] = None,
+    ) -> list[Hit]:  # pragma: no cover
         raise NotImplementedError
+
+
+def _check_status(engine_name: str, status: int, text: str) -> bool:
+    """Return True if usable; raise _EngineBlocked on explicit block/throttle."""
+    if status in (401, 403, 429, 503):
+        raise _EngineBlocked(f"{engine_name} http {status}")
+    if status != 200:
+        return False
+    if _looks_blocked(text):
+        raise _EngineBlocked(f"{engine_name} captcha/block")
+    return True
 
 
 class DuckDuckGoHTML(Engine):
     name = "ddg-html"
     kind = "web"
 
-    def search(self, query: str, limit: int, session: Any = None) -> list[Hit]:
+    def search(self, query: str, limit: int, session: Any = None, secret_getter: Any = None) -> list[Hit]:
         status, text = _get(
             f"https://html.duckduckgo.com/html/?q={quote_plus(query)}",
             headers={"Referer": "https://duckduckgo.com/"}, session=session,
         )
-        if status != 200 or _looks_blocked(text):
+        if not _check_status(self.name, status, text):
             return []
-        tree = lhtml.fromstring(text)
+        tree = _parse_html(text)
+        if tree is None:
+            return []
         hits: list[Hit] = []
         for index, node in enumerate(tree.xpath("//div[contains(@class,'result') and not(contains(@class,'result--ad'))]")):
             anchors = node.xpath(".//a[contains(@class,'result__a')]")
@@ -225,14 +288,16 @@ class BingHTML(Engine):
     name = "bing-html"
     kind = "web"
 
-    def search(self, query: str, limit: int, session: Any = None) -> list[Hit]:
+    def search(self, query: str, limit: int, session: Any = None, secret_getter: Any = None) -> list[Hit]:
         status, text = _get(
             f"https://www.bing.com/search?q={quote_plus(query)}&count={max(limit, 10)}&setlang=en",
             session=session,
         )
-        if status != 200 or _looks_blocked(text):
+        if not _check_status(self.name, status, text):
             return []
-        tree = lhtml.fromstring(text)
+        tree = _parse_html(text)
+        if tree is None:
+            return []
         hits: list[Hit] = []
         for index, node in enumerate(tree.xpath("//li[contains(@class,'b_algo')]")):
             anchors = node.xpath(".//h2//a")
@@ -254,11 +319,13 @@ class BingRSS(Engine):
     name = "bing-rss"
     kind = "web"
 
-    def search(self, query: str, limit: int, session: Any = None) -> list[Hit]:
+    def search(self, query: str, limit: int, session: Any = None, secret_getter: Any = None) -> list[Hit]:
         status, text = _get(
             f"https://www.bing.com/search?q={quote_plus(query)}&format=rss&count={max(limit, 10)}",
             session=session,
         )
+        if status in (403, 429, 503):
+            raise _EngineBlocked(f"{self.name} http {status}")
         if status != 200:
             return []
         return _relevance_guard(query, _parse_rss(text, self.name, "web")[:limit])
@@ -268,11 +335,13 @@ class YahooHTML(Engine):
     name = "yahoo"
     kind = "web"
 
-    def search(self, query: str, limit: int, session: Any = None) -> list[Hit]:
+    def search(self, query: str, limit: int, session: Any = None, secret_getter: Any = None) -> list[Hit]:
         status, text = _get(f"https://search.yahoo.com/search?p={quote_plus(query)}", session=session)
-        if status != 200 or _looks_blocked(text):
+        if not _check_status(self.name, status, text):
             return []
-        tree = lhtml.fromstring(text)
+        tree = _parse_html(text)
+        if tree is None:
+            return []
         hits: list[Hit] = []
         for index, node in enumerate(tree.xpath("//div[contains(@class,'algo')]")):
             anchors = node.xpath(".//h3//a")
@@ -294,11 +363,13 @@ class GoogleNewsRSS(Engine):
     name = "google-news"
     kind = "news"
 
-    def search(self, query: str, limit: int, session: Any = None) -> list[Hit]:
+    def search(self, query: str, limit: int, session: Any = None, secret_getter: Any = None) -> list[Hit]:
         status, text = _get(
             f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en",
             session=session,
         )
+        if status in (403, 429, 503):
+            raise _EngineBlocked(f"{self.name} http {status}")
         if status != 200:
             return []
         return _parse_rss(text, self.name, "news")[:limit]
@@ -308,10 +379,12 @@ class BingNewsRSS(Engine):
     name = "bing-news"
     kind = "news"
 
-    def search(self, query: str, limit: int, session: Any = None) -> list[Hit]:
+    def search(self, query: str, limit: int, session: Any = None, secret_getter: Any = None) -> list[Hit]:
         status, text = _get(
             f"https://www.bing.com/news/search?q={quote_plus(query)}&format=RSS", session=session
         )
+        if status in (403, 429, 503):
+            raise _EngineBlocked(f"{self.name} http {status}")
         if status != 200:
             return []
         return _parse_rss(text, self.name, "news")[:limit]
@@ -321,11 +394,13 @@ class MarginaliaJSON(Engine):
     name = "marginalia"
     kind = "web"
 
-    def search(self, query: str, limit: int, session: Any = None) -> list[Hit]:
+    def search(self, query: str, limit: int, session: Any = None, secret_getter: Any = None) -> list[Hit]:
         status, text = _get(
             f"https://api2.marginalia-search.com/public/search?query={quote_plus(query)}",
             headers={"API-Key": "public", "Accept": "application/json"}, session=session,
         )
+        if status in (403, 429, 503):
+            raise _EngineBlocked(f"{self.name} http {status}")
         if status != 200:
             return []
         try:
@@ -347,18 +422,18 @@ class MarginaliaJSON(Engine):
 class SearxNG(Engine):
     name = "searxng"
     kind = "web"
+    needs = ("SEARXNG_URL",)
 
-    def available(self) -> bool:
-        return bool(os.getenv("SEARXNG_URL"))
-
-    def search(self, query: str, limit: int, session: Any = None) -> list[Hit]:
-        base = (os.getenv("SEARXNG_URL") or "").rstrip("/")
+    def search(self, query: str, limit: int, session: Any = None, secret_getter: Any = None) -> list[Hit]:
+        base = self._secret("SEARXNG_URL", secret_getter).rstrip("/")
         if not base:
             return []
         status, text = _get(
             f"{base}/search?q={quote_plus(query)}&format=json",
             headers={"Accept": "application/json"}, session=session,
         )
+        if status in (403, 429, 503):
+            raise _EngineBlocked(f"{self.name} http {status}")
         if status != 200:
             return []
         try:
@@ -380,18 +455,18 @@ class SearxNG(Engine):
 class BraveFree(Engine):
     name = "brave-free"
     kind = "web"
+    needs = ("BRAVE_SEARCH_API_KEY",)
 
-    def available(self) -> bool:
-        return bool(os.getenv("BRAVE_SEARCH_API_KEY"))
-
-    def search(self, query: str, limit: int, session: Any = None) -> list[Hit]:
-        key = os.getenv("BRAVE_SEARCH_API_KEY") or ""
+    def search(self, query: str, limit: int, session: Any = None, secret_getter: Any = None) -> list[Hit]:
+        key = self._secret("BRAVE_SEARCH_API_KEY", secret_getter)
         if not key:
             return []
         status, text = _get(
             f"https://api.search.brave.com/res/v1/web/search?q={quote_plus(query)}&count={min(limit, 20)}",
             headers={"X-Subscription-Token": key, "Accept": "application/json"}, session=session,
         )
+        if status in (401, 403, 429, 503):
+            raise _EngineBlocked(f"{self.name} http {status}")
         if status != 200:
             return []
         try:
@@ -413,14 +488,14 @@ class DDGSPackage(Engine):
     name = "ddgs"
     kind = "web"
 
-    def available(self) -> bool:
+    def available(self, secret_getter: Any = None) -> bool:
         try:
             import ddgs  # noqa: F401
             return True
         except ImportError:
             return False
 
-    def search(self, query: str, limit: int, session: Any = None) -> list[Hit]:
+    def search(self, query: str, limit: int, session: Any = None, secret_getter: Any = None) -> list[Hit]:
         try:
             from ddgs import DDGS
 
@@ -448,11 +523,11 @@ ENGINES_BY_NAME = {engine.name: engine for engine in DEFAULT_ENGINES}
 
 
 # ------------------------------------------------------------------- verticals
-def _wiki(query: str, limit: int) -> list[Hit]:
+def _wiki(query: str, limit: int, settings: Optional[Settings] = None) -> list[Hit]:
     status, text = _get(
         "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit="
         f"{limit}&srsearch={quote_plus(query)}",
-        headers={"Accept": "application/json"},
+        headers={"Accept": "application/json"}, settings=settings,
     )
     if status != 200:
         return []
@@ -469,11 +544,11 @@ def _wiki(query: str, limit: int) -> list[Hit]:
     ]
 
 
-def _stackexchange(query: str, limit: int) -> list[Hit]:
+def _stackexchange(query: str, limit: int, settings: Optional[Settings] = None) -> list[Hit]:
     status, text = _get(
         "https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&site=stackoverflow"
         f"&pagesize={limit}&q={quote_plus(query)}&filter=default",
-        headers={"Accept": "application/json"},
+        headers={"Accept": "application/json"}, settings=settings,
     )
     if status != 200:
         return []
@@ -489,9 +564,10 @@ def _stackexchange(query: str, limit: int) -> list[Hit]:
     ]
 
 
-def _arxiv(query: str, limit: int) -> list[Hit]:
+def _arxiv(query: str, limit: int, settings: Optional[Settings] = None) -> list[Hit]:
     status, text = _get(
-        f"http://export.arxiv.org/api/query?search_query=all:{quote_plus(query)}&max_results={limit}"
+        f"https://export.arxiv.org/api/query?search_query=all:{quote_plus(query)}&max_results={limit}",
+        settings=settings,
     )
     if status != 200:
         return []
@@ -499,10 +575,10 @@ def _arxiv(query: str, limit: int) -> list[Hit]:
     return hits[:limit]
 
 
-def _reddit(query: str, limit: int) -> list[Hit]:
+def _reddit(query: str, limit: int, settings: Optional[Settings] = None) -> list[Hit]:
     status, text = _get(
         f"https://www.reddit.com/search.json?q={quote_plus(query)}&limit={limit}&sort=relevance",
-        headers={"Accept": "application/json"}, 
+        headers={"Accept": "application/json"}, settings=settings,
     )
     if status != 200:
         return []
@@ -524,10 +600,10 @@ def _reddit(query: str, limit: int) -> list[Hit]:
     return hits
 
 
-def _hackernews(query: str, limit: int) -> list[Hit]:
+def _hackernews(query: str, limit: int, settings: Optional[Settings] = None) -> list[Hit]:
     status, text = _get(
         f"https://hn.algolia.com/api/v1/search?query={quote_plus(query)}&hitsPerPage={limit}",
-        headers={"Accept": "application/json"},
+        headers={"Accept": "application/json"}, settings=settings,
     )
     if status != 200:
         return []
@@ -544,13 +620,22 @@ def _hackernews(query: str, limit: int) -> list[Hit]:
     return hits
 
 
-VERTICALS: dict[str, Callable[[str, int], list[Hit]]] = {
-    "web": lambda q, n: [],          # web = the federation above
-    "news": lambda q, n: [],         # news engines are in the federation
-    "reference": _wiki,
-    "code": _stackexchange,
-    "papers": _arxiv,
-    "discussions": lambda q, n: _reddit(q, n) or _hackernews(q, n),
+def _discussions(query: str, limit: int, settings: Optional[Settings] = None) -> list[list[Hit]]:
+    buckets: list[list[Hit]] = []
+    for fn in (_reddit, _hackernews):
+        got = fn(query, limit, settings)
+        if got:
+            buckets.append(got)
+    return buckets
+
+
+VERTICALS: dict[str, Callable[[str, int, Optional[Settings]], list[list[Hit]]]] = {
+    "web": lambda q, n, s=None: [],
+    "news": lambda q, n, s=None: [],
+    "reference": lambda q, n, s=None: [h] if (h := _wiki(q, n, s)) else [],
+    "code": lambda q, n, s=None: [h] if (h := _stackexchange(q, n, s)) else [],
+    "papers": lambda q, n, s=None: [h] if (h := _arxiv(q, n, s)) else [],
+    "discussions": _discussions,
 }
 
 
@@ -558,9 +643,16 @@ VERTICALS: dict[str, Callable[[str, int], list[Hit]]] = {
 class Federation:
     """Runs engines in parallel, merges by RRF, and remembers what is broken."""
 
-    def __init__(self, settings: Settings, engines: Optional[Iterable[Engine]] = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        engines: Optional[Iterable[Engine]] = None,
+        *,
+        secret_getter: Optional[Callable[[str], Optional[str]]] = None,
+    ) -> None:
         self.settings = settings
         self.engines = list(engines) if engines is not None else list(DEFAULT_ENGINES)
+        self.secret_getter = secret_getter
         self._cache: dict[tuple[str, str], tuple[float, list[Hit]]] = {}
         self._cooldown: dict[str, float] = {}
         self._lock = threading.Lock()
@@ -569,7 +661,7 @@ class Federation:
     def _usable(self, engine: Engine) -> bool:
         with self._lock:
             until = self._cooldown.get(engine.name, 0.0)
-        return time.time() >= until and engine.available()
+        return time.time() >= until and engine.available(self.secret_getter)
 
     def _penalise(self, engine: Engine, *, blocked: bool) -> None:
         with self._lock:
@@ -604,25 +696,33 @@ class Federation:
         if not query:
             return {"ok": False, "error": "empty query", "results": []}
 
-        selected = [e for e in self.engines if e.name in engines] if engines else list(self.engines)
+        if engines:
+            wanted = set(engines)
+            selected = [e for e in self.engines if e.name in wanted]
+        elif vertical == "news":
+            selected = [e for e in self.engines if e.kind == "news"]
+        else:
+            selected = list(self.engines)
+
         report: dict[str, Any] = {}
         buckets: list[list[Hit]] = []
 
-        vertical_hits: list[Hit] = []
-        if vertical and vertical != "web":
+        vertical_buckets: list[list[Hit]] = []
+        if vertical and vertical not in ("web", "news"):
             handler = VERTICALS.get(vertical)
             if handler:
                 try:
-                    vertical_hits = handler(query, max(limit, 10))
-                    report[f"vertical:{vertical}"] = len(vertical_hits)
+                    vertical_buckets = handler(query, max(limit, 10), self.settings)
+                    report[f"vertical:{vertical}"] = sum(len(b) for b in vertical_buckets)
                 except Exception as exc:
                     report[f"vertical:{vertical}"] = f"error: {exc}"
 
-        session = _session()
         tasks = {}
         per_engine = max(10, limit)
         with ThreadPoolExecutor(max_workers=6) as pool:
             for engine in selected:
+                if not engine.available(self.secret_getter):
+                    continue
                 if not self._usable(engine):
                     report[engine.name] = "cooling-down"
                     continue
@@ -632,13 +732,17 @@ class Federation:
                     if cached:
                         buckets.append(cached)
                     continue
-                tasks[pool.submit(self._run_engine, engine, query, per_engine, session)] = engine
+                tasks[pool.submit(self._run_engine, engine, query, per_engine)] = engine
 
             try:
                 for future in as_completed(tasks, timeout=45):
                     engine = tasks[future]
                     try:
                         hits = future.result()
+                    except _EngineBlocked as exc:
+                        self._penalise(engine, blocked=True)
+                        report[engine.name] = f"blocked ({exc})"
+                        continue
                     except Exception as exc:
                         self._penalise(engine, blocked=False)
                         report[engine.name] = f"error: {type(exc).__name__}"
@@ -648,17 +752,13 @@ class Federation:
                         buckets.append(hits)
                         report[engine.name] = len(hits)
                     else:
-                        self._penalise(engine, blocked=True)
-                        report[engine.name] = "blocked-or-empty"
+                        report[engine.name] = 0
             except TimeoutError:
                 report["timeout"] = "some engines did not answer within 45s"
-        try:
-            session.close()
-        except Exception:
-            pass
 
-        if vertical_hits:
-            buckets.append(vertical_hits)
+        for v_bucket in vertical_buckets:
+            if v_bucket:
+                buckets.append(v_bucket)
         if extra:
             extra_hits = [hit for hit in extra if hit.url]
             if extra_hits:
@@ -675,8 +775,15 @@ class Federation:
             "engines": report,
         }
 
-    def _run_engine(self, engine: Engine, query: str, limit: int, session: Any) -> list[Hit]:
-        hits = engine.search(query, limit, session=session)
+    def _run_engine(self, engine: Engine, query: str, limit: int) -> list[Hit]:
+        session = _session(self.settings)
+        try:
+            hits = engine.search(query, limit, session=session, secret_getter=self.secret_getter)
+        finally:
+            try:
+                session.close()
+            except Exception:
+                pass
         # Dedupe inside one engine's own list.
         seen: set[str] = set()
         out: list[Hit] = []

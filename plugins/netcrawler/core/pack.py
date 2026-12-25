@@ -27,40 +27,75 @@ logger = logging.getLogger("netcrawler.pack")
 _WORKER = Path(__file__).resolve().parent.parent / "pack_worker.py"
 
 
-def pack_home() -> str:
-    return os.environ.get("NETCRAWLER_PACK_HOME") or r"D:\Hermes\browser-pack"
+_DEFAULT_PACK_CANDIDATES = (
+    r"S:\Hermes\browser-pack",
+    r"D:\Hermes\browser-pack",
+)
+_REQUIRED_PACK_FILES = ("base_spine.py", "session.py", "repeater.py")
 
 
-def available() -> tuple[bool, str]:
+def _has_pack_files(path: Path) -> bool:
+    return all((path / name).is_file() for name in _REQUIRED_PACK_FILES)
+
+
+def pack_home(configured: str = "") -> str:
+    """Resolve the browser-pack directory: explicit setting -> env var -> known drives."""
+    candidates = [
+        configured.strip(),
+        (os.environ.get("NETCRAWLER_PACK_HOME") or "").strip(),
+        *_DEFAULT_PACK_CANDIDATES,
+    ]
+    for candidate in candidates:
+        if candidate and _has_pack_files(Path(candidate)):
+            return candidate
+    for candidate in candidates:
+        if candidate:
+            return candidate
+    return _DEFAULT_PACK_CANDIDATES[0]
+
+
+def _pack_python(home: Path) -> str:
+    """Prefer the pack's own venv interpreter when present, else current Python."""
+    for rel in (Path(".venv") / "Scripts" / "python.exe", Path(".venv") / "bin" / "python"):
+        candidate = home / rel
+        if candidate.is_file():
+            return str(candidate)
+    return sys.executable
+
+
+def available(configured: str = "") -> tuple[bool, str]:
     """True when the pack project is present. No browser launch, no network."""
-    home = Path(pack_home())
-    missing = [name for name in ("base_spine.py", "session.py", "repeater.py")
-               if not (home / name).is_file()]
+    home = Path(pack_home(configured))
+    missing = [name for name in _REQUIRED_PACK_FILES if not (home / name).is_file()]
     if missing:
         return False, (f"pack not found at {home} (missing {', '.join(missing)}); "
-                       f"set NETCRAWLER_PACK_HOME")
+                       f"set pack_home in plugin settings or NETCRAWLER_PACK_HOME")
     return True, ""
 
 
-def call(payload: dict[str, Any], timeout_s: Optional[float] = None) -> dict[str, Any]:
+def call(payload: dict[str, Any], timeout_s: Optional[float] = None, *, configured: str = "") -> dict[str, Any]:
     """Run one op in the pack worker. Never raises for worker-side failures."""
-    ok, reason = available()
+    ok, reason = available(configured)
     if not ok:
         return {"ok": False, "error": {"code": "pack_unavailable", "message": reason}}
 
+    resolved_home = pack_home(configured)
+    home_path = Path(resolved_home)
     env = dict(os.environ)
-    env["NETCRAWLER_PACK_HOME"] = pack_home()
+    env["NETCRAWLER_PACK_HOME"] = resolved_home
     env.pop("PYTHONPATH", None)          # keep the child on its own import path
     budget = float(timeout_s or 90)
     try:
         completed = subprocess.run(
-            [sys.executable, str(_WORKER)],
+            [_pack_python(home_path), str(_WORKER)],
             input=json.dumps(payload),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=budget,
             env=env,
-            cwd=str(Path(pack_home())),
+            cwd=str(home_path),
         )
     except subprocess.TimeoutExpired:
         return {"ok": False,
@@ -86,38 +121,38 @@ def call(payload: dict[str, Any], timeout_s: Optional[float] = None) -> dict[str
 # ---------------------------------------------------------------- convenience
 
 def render(url: str, *, session: str = "", headless: bool = True,
-           max_flows: int = 120, timeout_s: float = 90) -> dict[str, Any]:
+           max_flows: int = 120, timeout_s: float = 90, pack_home_dir: str = "") -> dict[str, Any]:
     return call({"op": "render", "url": url, "session": session,
-                 "headless": headless, "max_flows": max_flows}, timeout_s)
+                 "headless": headless, "max_flows": max_flows}, timeout_s, configured=pack_home_dir)
 
 
-def session_list() -> dict[str, Any]:
-    return call({"op": "session_list"}, 60)
+def session_list(*, pack_home_dir: str = "") -> dict[str, Any]:
+    return call({"op": "session_list"}, 60, configured=pack_home_dir)
 
 
 def session_capture(url: str, *, label: str = "", wait_s: float = 3.0,
-                    timeout_s: float = 90) -> dict[str, Any]:
+                    timeout_s: float = 90, pack_home_dir: str = "") -> dict[str, Any]:
     return call({"op": "session_capture", "url": url, "label": label,
-                 "wait_s": wait_s}, timeout_s)
+                 "wait_s": wait_s}, timeout_s, configured=pack_home_dir)
 
 
-def session_show(session_id: str) -> dict[str, Any]:
-    return call({"op": "session_show", "id": session_id}, 60)
+def session_show(session_id: str, *, pack_home_dir: str = "") -> dict[str, Any]:
+    return call({"op": "session_show", "id": session_id}, 60, configured=pack_home_dir)
 
 
-def session_fork(session_id: str, url: str = "", *, timeout_s: float = 90) -> dict[str, Any]:
-    return call({"op": "session_fork", "id": session_id, "url": url}, timeout_s)
+def session_fork(session_id: str, url: str = "", *, timeout_s: float = 90, pack_home_dir: str = "") -> dict[str, Any]:
+    return call({"op": "session_fork", "id": session_id, "url": url}, timeout_s, configured=pack_home_dir)
 
 
-def session_lineage(session_id: str) -> dict[str, Any]:
-    return call({"op": "session_lineage", "id": session_id}, 60)
+def session_lineage(session_id: str, *, pack_home_dir: str = "") -> dict[str, Any]:
+    return call({"op": "session_lineage", "id": session_id}, 60, configured=pack_home_dir)
 
 
-def replay_send(**kwargs: Any) -> dict[str, Any]:
+def replay_send(*, pack_home_dir: str = "", **kwargs: Any) -> dict[str, Any]:
     payload = {"op": "replay_send"}
     payload.update(kwargs)
-    return call(payload, float(kwargs.get("timeout_s") or 60) + 20)
+    return call(payload, float(kwargs.get("timeout_s") or 60) + 20, configured=pack_home_dir)
 
 
-def replay_diff(a: int, b: int) -> dict[str, Any]:
-    return call({"op": "replay_diff", "a": a, "b": b}, 60)
+def replay_diff(a: int, b: int, *, pack_home_dir: str = "") -> dict[str, Any]:
+    return call({"op": "replay_diff", "a": a, "b": b}, 60, configured=pack_home_dir)
