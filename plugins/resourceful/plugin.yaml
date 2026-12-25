@@ -1,7 +1,8 @@
 name: resourceful
 label: Resourceful
 kind: standalone
-version: 1.1.0
+version: 1.2.0
+requires_hermes: ">=1.1.0"
 author: Fox
 description: >
   Makes the agent use what it already has. Nothing to set up (the gear icon here
@@ -13,9 +14,10 @@ description: >
   matching only: no model calls, no network, nothing stored.
 provides_tools: []
 provides_hooks:
+  - on_session_finalize
+  - post_tool_call
   - pre_llm_call
   - transform_tool_result
-  - post_tool_call
 config_schema:
   suggest_installed:
     type: bool

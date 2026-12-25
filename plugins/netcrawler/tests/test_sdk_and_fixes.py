@@ -198,7 +198,7 @@ def test_pack_home_prefers_configured_directory(tmp_path):
 
 
 # ----------------------------------------------------------- local fixture server
-HIT_COUNT = {"page": 0}
+HIT_COUNT = {"page": 0, "dynamic_ver": 1}
 
 
 class _FixtureHandler(BaseHTTPRequestHandler):
@@ -227,6 +227,30 @@ class _FixtureHandler(BaseHTTPRequestHandler):
                 '<ul><li class="row"><a href="/item-a">Alpha</a><span>$10</span></li>'
                 '<li class="row"><a href="/item-b">Beta</a><span>$20</span></li></ul>'
                 "</body></html>"
+            )
+            return self._send(200, html.encode(), "text/html; charset=utf-8")
+        if self.path == "/dynamic":
+            ver = HIT_COUNT["dynamic_ver"]
+            html = (
+                f'<!doctype html><html><head><title>Dynamic v{ver}</title></head>'
+                f'<body><h1>Version {ver}</h1><p>Content revision number {ver} with unique payload {ver * 111}.</p>'
+                f'<a href="/page">Back to catalog</a></body></html>'
+            )
+            return self._send(200, html.encode(), "text/html; charset=utf-8")
+        if self.path == "/crawl-root":
+            html = (
+                '<!doctype html><html><head><title>Crawl Root</title></head><body>'
+                '<h1>Root</h1><p>Root page body for resumable crawl test.</p>'
+                '<a href="/crawl-p1">Page 1</a><a href="/crawl-p2">Page 2</a>'
+                "</body></html>"
+            )
+            return self._send(200, html.encode(), "text/html; charset=utf-8")
+        if self.path in ("/crawl-p1", "/crawl-p2"):
+            tag = self.path.lstrip("/")
+            html = (
+                f'<!doctype html><html><head><title>{tag}</title></head><body>'
+                f'<h1>{tag}</h1><p>Distinct content for {tag} in resumable frontier test.</p>'
+                '<a href="/crawl-root">Home</a></body></html>'
             )
             return self._send(200, html.encode(), "text/html; charset=utf-8")
         if self.path == "/item-a":
@@ -316,7 +340,7 @@ def test_sdk_plugin_tools_cache_policy_commands_and_provider(fixture_server, tmp
 
         # 6. Slash command & CLI subcommands work cleanly.
         slash_out = host.run_command("netcrawler", "status")
-        assert "NetCrawler v2.0.0" in slash_out
+        assert "NetCrawler v2.1.0" in slash_out
 
         cli_out = host.run_command("netcrawler status", ())
         assert "Corpus:" in cli_out
@@ -337,3 +361,82 @@ def test_sdk_plugin_tools_cache_policy_commands_and_provider(fixture_server, tmp
         assert len(ext["data"]) == 2
         assert "Catalog" in ext["data"][0]["title"]
         assert "error" in ext["data"][1]
+
+
+def test_v21_batch_fetch_change_detection_link_graph_and_resumable_crawl(fixture_server):
+    from hermes_sdk.testing import FakeServices, TestHost
+    import netcrawler
+
+    services = FakeServices(settings={"request_delay_ms": 0, "corpus_max_docs": 100})
+    with TestHost(netcrawler.plugin, services=services) as host:
+        # 1. Batch fetch of multiple URLs in one call
+        HIT_COUNT["dynamic_ver"] = 1
+        batch = json.loads(host.call_tool("net_fetch", {
+            "urls": [fixture_server + "/page", fixture_server + "/dynamic"],
+            "mode": "http",
+        }))
+        assert batch["ok"] is True
+        assert batch["batch"] is True
+        assert batch["succeeded"] == 2
+        assert batch["results"][1]["is_new"] is True
+        assert batch["results"][1]["changed"] is False
+        h1 = batch["results"][1]["content_hash"]
+
+        # 2. Change detection on re-fetch after content mutates
+        HIT_COUNT["dynamic_ver"] = 2
+        refetch = json.loads(host.call_tool("net_fetch", {
+            "url": fixture_server + "/dynamic",
+            "mode": "http",
+        }))
+        assert refetch["ok"] is True
+        assert refetch["is_new"] is False
+        assert refetch["changed"] is True
+        assert refetch["prev_content_hash"] == h1
+        assert refetch["content_hash"] != h1
+
+        # 3. Link-graph query (outlinks from /dynamic and backlinks to /page)
+        links_dyn = json.loads(host.call_tool("net_corpus", {
+            "action": "links",
+            "url": fixture_server + "/dynamic",
+            "direction": "out",
+        }))
+        assert links_dyn["ok"] is True
+        assert any(l["url"].endswith("/page") for l in links_dyn["outlinks"])
+
+        links_page = json.loads(host.call_tool("net_corpus", {
+            "action": "links",
+            "url": fixture_server + "/page",
+            "direction": "in",
+        }))
+        assert links_page["ok"] is True
+        assert any(l["src_url"].endswith("/dynamic") for l in links_page["inlinks"])
+
+        # 4. Resumable crawl: cap at 1 page first (leaves /crawl-p1 & /crawl-p2 queued in SQLite frontier)
+        first = json.loads(host.call_tool("net_crawl", {
+            "url": fixture_server + "/crawl-root",
+            "max_pages": 1,
+            "max_depth": 1,
+            "concurrency": 1,
+            "use_sitemap": False,
+            "respect_robots": False,
+            "allow_browser": False,
+            "wait_s": 15,
+        }))
+        assert first["ok"] is True
+        assert first["pages"] == 1
+        jid = first["job_id"]
+
+        # Resume the same crawl with a higher page cap -> picks up queued children without repeating root
+        resumed = json.loads(host.call_tool("net_crawl", {
+            "resume_job_id": jid,
+            "max_pages": 5,
+            "concurrency": 1,
+            "wait_s": 15,
+        }))
+        assert resumed["ok"] is True
+        assert resumed["job_id"] == jid
+        assert resumed["pages"] >= 2
+        # Verify both child pages are now in corpus
+        p1 = json.loads(host.call_tool("net_corpus", {"action": "get", "url": fixture_server + "/crawl-p1"}))
+        p2 = json.loads(host.call_tool("net_corpus", {"action": "get", "url": fixture_server + "/crawl-p2"}))
+        assert p1["ok"] is True and p2["ok"] is True

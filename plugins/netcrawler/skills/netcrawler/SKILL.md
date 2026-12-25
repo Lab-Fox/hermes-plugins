@@ -1,7 +1,7 @@
 ---
 name: netcrawler
 description: "Crawl sites, clear gates, search keyless, harvest APIs, and probe endpoints with netcrawler."
-version: 2.0.0
+version: 2.1.0
 author: Fox, Hermes Agent
 license: MIT
 platforms: [linux, macos, windows]
@@ -47,12 +47,12 @@ Every tool returns JSON with `ok`. On failure read `error.code`, `blocked`, and
 | Tool | Use |
 |---|---|
 | `net_search` | `query`, `limit`, `fetch`, `read_count`, `vertical` (web/news/reference/code/papers/discussions), `engines`, `site`, `use_hermes_search`, `max_chars` |
-| `net_fetch` | `url`, `mode` (auto/http/browser), `headless`, `save`, `query`, `max_chars` |
-| `net_crawl` | `url`, `max_pages`, `max_depth`, `strategy` (bfs/dfs/best-first), `query`, `include`, `exclude`, `refresh`, `wait_s` |
+| `net_fetch` | `url` or `urls` (batch up to 10), `mode` (auto/http/browser), `headless`, `save`, `query`, `max_chars`; returns `changed` / `prev_content_hash` |
+| `net_crawl` | `url`, `resume_job_id`, `max_pages`, `max_depth`, `strategy` (bfs/dfs/best-first), `query`, `include`, `exclude`, `refresh`, `wait_s` |
 | `net_status` | `job_id`, `action` (status/list/cancel) |
 | `net_extract` | `url`/`doc_id`/`html`, `spec` = `{item, fields}`, `format` (json/csv), `refresh`, `resolve_urls` |
 | `net_api` | `url`, `endpoint`, `kind` (auto/wp/json), `items_path`, `fields`, `per_page`, `max_pages`, `max_items`, `store` |
-| `net_corpus` | `action` (search/get/sites/stats/export/delete/prune), `query`, `site`, `doc_id`, `url`, `path`, `max_docs` |
+| `net_corpus` | `action` (search/get/sites/stats/links/export/delete/prune), `query`, `site`, `doc_id`, `url`, `direction` (both/out/in), `path`, `max_docs` |
 | `net_browse` | `url`, `session`, `query`, `save`, `headless`, `max_flows`, `max_chars`, `timeout_s` |
 | `net_session` | `action` (list/capture/show/fork/lineage), `url`, `id`, `label`, `wait_s` |
 | `net_replay` | `action` (send/diff), `capture_id`, `flow`, `url`, `method`, `headers`, `set_headers`, `drop_headers`, `header_order`, `body_replace`, `a`, `b` |

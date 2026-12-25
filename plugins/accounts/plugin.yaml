@@ -21,3 +21,5 @@ description: >
   output limit and reasoning levels from NanoGPT's own model list.
 provides_tools: []
 provides_hooks: []
+provides_middleware:
+  - llm_request

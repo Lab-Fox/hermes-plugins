@@ -63,6 +63,7 @@ class CrawlOptions:
     adaptive: bool = True
     same_site: bool = True
     refresh: bool = False
+    resume_job_id: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -73,6 +74,7 @@ class CrawlOptions:
             "allow_browser": self.allow_browser, "concurrency": self.concurrency,
             "deadline_s": self.deadline_s, "adaptive": self.adaptive,
             "same_site": self.same_site, "refresh": self.refresh,
+            "resume_job_id": self.resume_job_id,
         }
 
 
@@ -93,7 +95,8 @@ class CrawlJob:
 
     def __init__(self, corpus: Corpus, settings: Settings, options: CrawlOptions,
                  clearances: Optional[dict[str, dict[str, str]]] = None) -> None:
-        self.id = f"crawl_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        self.resumed = bool(options.resume_job_id)
+        self.id = options.resume_job_id or f"crawl_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         self.corpus = corpus
         self.settings = settings
         self.options = options
@@ -161,7 +164,37 @@ class CrawlJob:
             priority = self._priority(norm, anchor, depth)
             heapq.heappush(self._heap, (priority, next(self._seq), norm, depth, anchor))
             self._cond.notify()
+        try:
+            self.corpus.frontier_save(self.id, [(norm, depth, priority)])
+        except Exception as exc:
+            logger.debug("frontier_save skipped for %s: %s", norm, exc)
         return True
+
+    def _restore_frontier(self) -> int:
+        """Load persisted frontier rows for a resumed crawl run."""
+        states = self.corpus.frontier_states(self.id)
+        for seen_url, state in states.items():
+            if state != "queued":
+                key = url_key(seen_url)
+                if key:
+                    self._seen.add(key)
+        queued = self.corpus.frontier_load(self.id)
+        restored = 0
+        with self._lock:
+            for row in queued:
+                u = normalize(str(row["url"]))
+                if not u:
+                    continue
+                key = url_key(u)
+                if not key or key in self._seen:
+                    continue
+                self._seen.add(key)
+                heapq.heappush(
+                    self._heap,
+                    (float(row["priority"]), next(self._seq), u, int(row["depth"]), ""),
+                )
+                restored += 1
+        return restored
 
     def _pop(self) -> Optional[tuple[str, int, str]]:
         with self._lock:
@@ -255,12 +288,14 @@ class CrawlJob:
             if not rules.allowed(url, "netcrawler"):
                 with self._lock:
                     self.skipped_robots += 1
+                self.corpus.frontier_mark(self.id, url, "skipped")
                 return
 
         ahead = self.corpus.get_doc(url=url) if not self.options.refresh else None
         if ahead and ahead.get("text"):
             with self._lock:
                 self.duplicates += 1
+            self.corpus.frontier_mark(self.id, url, "done")
             # Cached: still harvest its links so coverage continues.
             try:
                 import json as _json
@@ -277,6 +312,7 @@ class CrawlJob:
         if not result.ok:
             with self._lock:
                 self.pages_failed += 1
+            self.corpus.frontier_mark(self.id, url, "failed")
             self.corpus.update_run(self.id, counts=self.counts())
             return
 
@@ -284,6 +320,7 @@ class CrawlJob:
         if self.options.query and doc.get("markdown"):
             doc["fit_markdown"] = prune_to_markdown(result.text, self.options.query)
         saved = self.corpus.upsert_doc(doc, run_id=self.id)
+        self.corpus.frontier_mark(self.id, url, "done")
 
         with self._lock:
             self.pages_done += 1
@@ -333,8 +370,10 @@ class CrawlJob:
         self.status = "running"
         self.corpus.save_run(self.id, self.options.seed, self.options.as_dict())
         try:
-            self.add(self.options.seed, 0, anchor="seed")
-            self._seed_from_sitemaps()
+            restored = self._restore_frontier() if self.resumed else 0
+            if not self.resumed or restored == 0:
+                self.add(self.options.seed, 0, anchor="seed")
+                self._seed_from_sitemaps()
 
             workers = max(1, min(self.options.concurrency, 8))
             threads = [threading.Thread(target=self._worker, daemon=True, name=f"netcrawler-{self.id}-{i}")

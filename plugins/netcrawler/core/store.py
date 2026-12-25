@@ -224,11 +224,11 @@ class Corpus:
 
     # -------------------------------------------------------------------- docs
     def upsert_doc(self, doc: dict[str, Any], run_id: str = "") -> dict[str, Any]:
-        """Insert or refresh one document. Returns ``{id, new, duplicate}``."""
+        """Insert or refresh one document. Returns ``{id, new, duplicate, changed, prev_content_hash}``."""
         url = doc.get("final_url") or doc.get("url") or ""
         key = url_key(url)
         if not key:
-            return {"id": 0, "new": False, "duplicate": True}
+            return {"id": 0, "new": False, "duplicate": True, "changed": False, "prev_content_hash": ""}
         conn = self.conn
         site_id = self._site_id(url)
         now = utcnow()
@@ -252,9 +252,13 @@ class Corpus:
         )
 
         duplicate = False
+        changed = False
+        prev_hash = ""
         incoming_hash = doc.get("content_hash") or ""
         if existing:
-            duplicate = bool(existing["content_hash"]) and existing["content_hash"] == incoming_hash
+            prev_hash = str(existing["content_hash"] or "")
+            duplicate = bool(prev_hash) and prev_hash == incoming_hash
+            changed = bool(prev_hash and incoming_hash and prev_hash != incoming_hash)
             conn.execute(
                 """UPDATE docs SET site_id=?, url=?, url_key=?, title=?, description=?, lang=?,
                    canonical=?, markdown=?, text=?, fit_markdown=?, meta_json=?, jsonld_json=?,
@@ -288,7 +292,13 @@ class Corpus:
         conn.execute("UPDATE sites SET docs=(SELECT COUNT(*) FROM docs WHERE site_id=?) WHERE id=?",
                      (site_id, site_id))
         conn.commit()
-        return {"id": doc_id, "new": existing is None, "duplicate": duplicate}
+        return {
+            "id": doc_id,
+            "new": existing is None,
+            "duplicate": duplicate,
+            "changed": changed,
+            "prev_content_hash": prev_hash,
+        }
 
     def get_doc(self, *, doc_id: Optional[int] = None, url: Optional[str] = None) -> Optional[dict[str, Any]]:
         conn = self.conn
@@ -530,6 +540,64 @@ class Corpus:
             out.append(item)
         return out
 
+    # -------------------------------------------------------------- link graph
+    def get_links(
+        self,
+        *,
+        doc_id: Optional[int] = None,
+        url: Optional[str] = None,
+        direction: str = "both",
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Query outlinks and/or backlinks for a corpus document or URL."""
+        conn = self.conn
+        doc = self.get_doc(doc_id=doc_id, url=url) if (doc_id or url) else None
+        resolved_id = int(doc["id"]) if doc else (int(doc_id) if doc_id else 0)
+        resolved_url = (doc.get("url") if doc else None) or (url or "")
+
+        outlinks: list[dict[str, Any]] = []
+        inlinks: list[dict[str, Any]] = []
+        lim = max(1, min(int(limit), 500))
+
+        if direction in ("both", "out") and resolved_id:
+            rows = conn.execute(
+                "SELECT dst_url, anchor FROM links WHERE src_id=? LIMIT ?",
+                (resolved_id, lim),
+            ).fetchall()
+            outlinks = [{"url": r["dst_url"], "anchor": r["anchor"] or ""} for r in rows]
+
+        if direction in ("both", "in") and resolved_url:
+            candidates = {resolved_url}
+            if resolved_url.endswith("/"):
+                candidates.add(resolved_url.rstrip("/"))
+            else:
+                candidates.add(resolved_url + "/")
+            if url:
+                candidates.add(url)
+            placeholders = ",".join("?" for _ in candidates)
+            rows = conn.execute(
+                f"SELECT d.id AS src_id, d.url AS src_url, d.title AS src_title, l.anchor "
+                f"FROM links l JOIN docs d ON d.id=l.src_id "
+                f"WHERE l.dst_url IN ({placeholders}) LIMIT ?",
+                (*sorted(candidates), lim),
+            ).fetchall()
+            inlinks = [
+                {
+                    "src_id": int(r["src_id"]),
+                    "src_url": r["src_url"],
+                    "src_title": r["src_title"] or "",
+                    "anchor": r["anchor"] or "",
+                }
+                for r in rows
+            ]
+
+        return {
+            "doc_id": resolved_id or None,
+            "url": resolved_url,
+            "outlinks": outlinks,
+            "inlinks": inlinks,
+        }
+
     # --------------------------------------------------------------- frontier
     def frontier_save(self, run_id: str, items: Iterable[tuple[str, int, float]]) -> None:
         rows = [(run_id, url, depth, priority) for url, depth, priority in items]
@@ -547,9 +615,15 @@ class Corpus:
     def frontier_load(self, run_id: str) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             "SELECT url, depth, priority FROM frontier WHERE run_id=? AND state='queued' "
-            "ORDER BY priority DESC, depth ASC", (run_id,),
+            "ORDER BY priority ASC, depth ASC", (run_id,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def frontier_states(self, run_id: str) -> dict[str, str]:
+        rows = self.conn.execute(
+            "SELECT url, state FROM frontier WHERE run_id=?", (run_id,),
+        ).fetchall()
+        return {str(r["url"]): str(r["state"]) for r in rows}
 
     # ------------------------------------------------------------ host state
     def set_host_cookies(self, host: str, cookies: dict[str, str], status: int = 0) -> None:

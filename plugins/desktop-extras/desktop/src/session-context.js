@@ -200,6 +200,8 @@ function MeterPanel({ close }) {
     staleTime: 15000
   })
 
+  const prompt = usePrompt(storedId)
+
   const b = breakdown.data || {}
   const max = usage.context_max || b.context_max || 0
   const used = usage.context_used ?? b.context_used ?? 0
@@ -283,9 +285,187 @@ function MeterPanel({ close }) {
       // ── what Hermes's meter does not show ──
       jsx(Heading, { children: 'This chat so far' }),
       details,
+      prompt.data?.rule.off_now.length > 0 && jsxs('div', {
+        className: `${panelText} rounded border border-(--ui-accent)/40 px-2 py-1`,
+        children: [promptStatus(prompt.data), max ? jsx('span', { className: muted, children: ' The numbers above still count the whole prompt until a reply comes back.' }) : null]
+      }),
       jsx(Button, {
-        size: 'xs', variant: 'outline', className: 'mt-1 w-full', disabled: !storedId,
-        onClick: openDetails, children: 'Open full details (system prompt, every message)'
+        size: 'xs', variant: 'outline', className: 'mt-1 w-full',
+        onClick: openDetails, children: 'Open full details (choose the prompt, every message)'
+      })
+    ]
+  })
+}
+
+// ── Prompt control: what is sent to the AI ───────────────────────────────────
+// The choice is saved by the backend (/prompt) and applied to every request by prompt_control.py.
+
+const PROMPT = [TAB_ID, 'prompt']
+const usePrompt = sid => useQuery({
+  queryKey: [...PROMPT, sid || ''],
+  queryFn: () => {
+    const qs = new URLSearchParams({ session: sid || '' })
+    return rest('/prompt?' + qs.toString())
+  },
+  staleTime: 5000
+})
+
+/** One line that says what the AI gets, for the tab and the meter's popover. */
+function promptStatus(state) {
+  const off = state.rule.off_now.length
+  if (!off) return 'Everything is sent: Hermes works as an agent.'
+  if (state.rule.send === 'none') return 'Plain chatbot: only your messages and the AI\'s replies are sent.'
+  return `${off} of ${state.parts.length} parts are not sent.${state.rule.off_now.includes('tools') ? ' Tools are off, so the AI can only talk.' : ''}`
+}
+
+/** A checkbox that can also show "some of them". */
+function Tick({ checked, some, disabled, onChange, label, id }) {
+  return jsx('input', {
+    type: 'checkbox', id, checked, disabled, 'aria-label': label,
+    className: 'mt-0.5 size-4 shrink-0 cursor-pointer', style: { accentColor: 'var(--ui-accent)' },
+    ref: node => { if (node) node.indeterminate = !!some },
+    onChange: event => onChange(event.target.checked)
+  })
+}
+
+function PartRow({ part, sent, tokens, known, disabled, onChange }) {
+  const [open, setOpen] = useState(false)
+  const id = `desktop-extras-part-${part.id}`
+  const present = part.group === 'extra' || !known || !!part.text
+  return jsxs('div', {
+    className: 'border-b border-(--ui-stroke-secondary) px-3 py-2 last:border-b-0',
+    children: [
+      jsxs('div', {
+        className: 'flex items-start gap-2.5',
+        children: [
+          jsx(Tick, { id, checked: sent, disabled, onChange, label: `Send: ${part.label}` }),
+          jsxs('label', {
+            htmlFor: id, className: `min-w-0 flex-1 cursor-pointer ${present ? '' : 'opacity-60'}`,
+            children: [
+              jsx('div', { className: `text-sm ${sent ? '' : 'line-through opacity-70'}`, children: part.label }),
+              jsx('div', { className: 'text-xs text-(--ui-text-tertiary)', children: part.about })
+            ]
+          }),
+          jsx('span', {
+            className: 'shrink-0 text-xs tabular-nums text-(--ui-text-tertiary)',
+            children: tokens ? `~${compact(tokens)} tokens` : known && !present ? 'not in this chat' : ''
+          }),
+          part.text && jsx('button', {
+            type: 'button', className: 'shrink-0 text-xs text-(--ui-accent)', 'aria-expanded': open,
+            onClick: () => setOpen(!open), children: open ? 'Hide' : 'Read'
+          })
+        ]
+      }),
+      open && jsx('div', { className: `${preClass} ${boxClass} mt-2 max-h-72 overflow-auto p-2`, children: part.text })
+    ]
+  })
+}
+
+function PromptControl({ sid }) {
+  const client = useQueryClient()
+  const query = usePrompt(sid)
+  const runtimeId = useValue(host.state.focusedSessionId)
+  const [scope, setScope] = useState(null) // null: this chat when it has a choice of its own, else all chats
+  const [advanced, setAdvanced] = useState(null) // null: open when a custom choice is in use
+  const [saving, setSaving] = useState(false)
+  // Hermes's own count of the tool definitions; the stored prompt does not contain them.
+  const breakdown = useQuery({
+    queryKey: ['desktop-extras', 'breakdown', runtimeId],
+    queryFn: () => host.request('session.context_breakdown', { session_id: runtimeId }),
+    enabled: !!runtimeId, staleTime: 15000
+  })
+  if (query.error) return jsx('div', { className: `${boxClass} p-3 text-sm text-(--ui-text-tertiary)`, children: `Prompt control could not load (${query.error.message || query.error}). Restart Hermes if the plugin was just updated.` })
+  const state = query.data
+  if (!state) return jsx('div', { className: `${boxClass} p-3 text-sm text-(--ui-text-tertiary)`, children: 'Loading…' })
+
+  const forChat = !!sid && (scope ? scope === 'chat' : state.own)
+  const rule = forChat && !state.own ? state.all : forChat ? state.rule : state.all
+  const every = state.parts.map(part => part.id)
+  const off = new Set(rule.send === 'none' ? every : rule.send === 'all' ? [] : rule.off)
+  const toolTokens = (breakdown.data?.categories || []).filter(c => /tool|mcp/i.test(c.id || '')).reduce((sum, c) => sum + (c.tokens || 0), 0)
+  const tokensOf = part => part.id === 'tools' ? toolTokens : part.tokens
+  const total = state.parts.reduce((sum, part) => sum + tokensOf(part), 0)
+  const sentTokens = state.parts.reduce((sum, part) => sum + (off.has(part.id) ? 0 : tokensOf(part)), 0)
+  const showAdvanced = advanced ?? rule.send === 'custom'
+
+  const save = async body => {
+    setSaving(true)
+    try {
+      client.setQueryData([...PROMPT, sid || ''], await rest('/prompt', { method: 'POST', body: { session: sid || '', scope: forChat ? 'chat' : 'all', ...body } }))
+      client.invalidateQueries({ queryKey: PROMPT })
+    } catch (error) {
+      host.notifyError(error, 'The choice was not saved')
+    } finally {
+      setSaving(false)
+    }
+  }
+  const setParts = next => save(next.size === 0 ? { send: 'all', off: rule.off } : next.size === every.length ? { send: 'none', off: rule.off } : { send: 'custom', off: [...next] })
+  const toggle = (id, on) => { const next = new Set(off); if (on) next.delete(id); else next.add(id); return setParts(next) }
+  const group = name => state.parts.filter(part => part.group === name)
+  const list = name => jsx('div', {
+    className: boxClass,
+    children: group(name).map(part => jsx(PartRow, {
+      part, sent: !off.has(part.id), tokens: tokensOf(part), known: state.known, disabled: saving, onChange: on => toggle(part.id, on)
+    }, part.id))
+  })
+  const small = 'text-xs text-(--ui-text-tertiary)'
+
+  return jsxs('div', {
+    className: 'flex flex-col gap-3',
+    children: [
+      jsxs('div', {
+        className: 'flex flex-wrap items-center gap-2',
+        children: [
+          jsx('span', { className: small, children: 'Choose for' }),
+          jsx(Button, { size: 'xs', variant: forChat ? 'outline' : 'default', onClick: () => setScope('all'), children: 'All chats' }),
+          jsx(Button, { size: 'xs', variant: forChat ? 'default' : 'outline', disabled: !sid, title: sid ? '' : 'Send a first message to choose for one chat', onClick: () => setScope('chat'), children: 'This chat only' }),
+          state.own && jsx(Button, {
+            size: 'xs', variant: 'ghost', disabled: saving, title: 'Forget this chat\'s own choice',
+            onClick: async () => { await save({ scope: 'chat', reset: true }); setScope('all') }, children: 'Use "All chats" here again'
+          })
+        ]
+      }),
+      jsxs('div', {
+        className: `${boxClass} flex items-start gap-2.5 p-3`,
+        children: [
+          jsx(Tick, {
+            id: 'desktop-extras-send-all', checked: off.size === 0, some: off.size > 0 && off.size < every.length, disabled: saving,
+            label: 'Send the whole prompt', onChange: on => save({ send: on ? 'all' : 'none', off: rule.off })
+          }),
+          jsxs('label', {
+            htmlFor: 'desktop-extras-send-all', className: 'min-w-0 flex-1 cursor-pointer',
+            children: [
+              jsx('div', { className: 'text-sm font-medium', children: 'Send the whole prompt' }),
+              jsx('div', { className: small, children: 'Ticked: Hermes is an agent with tools, skills and memory. Not ticked: a plain chatbot that gets only the conversation.' })
+            ]
+          }),
+          total > 0 && jsx('span', { className: `shrink-0 tabular-nums ${small}`, children: `~${compact(sentTokens)} of ~${compact(total)} tokens` })
+        ]
+      }),
+      jsxs('div', {
+        className: 'flex flex-wrap items-center gap-2',
+        children: [
+          jsx('button', {
+            type: 'button', className: 'text-sm', 'aria-expanded': showAdvanced, onClick: () => setAdvanced(!showAdvanced),
+            children: `${showAdvanced ? '▾' : '▸'} Advanced: choose the parts`
+          }),
+          jsx('span', { className: `ml-auto ${small}`, children: off.size ? `${every.length - off.size} of ${every.length} sent` : 'all sent' }),
+          rule.send !== 'custom' && rule.off.length > 0 &&
+            jsx(Button, { size: 'xs', variant: 'ghost', disabled: saving, onClick: () => save({ send: 'custom', off: rule.off }), children: 'Use my last selection' })
+        ]
+      }),
+      showAdvanced && jsxs('div', {
+        className: 'flex flex-col gap-2',
+        children: [
+          jsx('div', { className: small, children: 'System prompt' }), list('prompt'),
+          jsx('div', { className: small, children: 'Sent beside it' }), list('extra')
+        ]
+      }),
+      jsx('div', {
+        className: small,
+        children: (forChat || !state.own ? '' : 'This chat has its own choice, so it does not follow this one. ') +
+          'A change counts from your next message and is not saved into the chat, so you can switch back at any time. ' +
+          'Scheduled jobs and subagents always get everything. The first reply after a change costs a little more, because the provider\'s cache starts over.'
       })
     ]
   })
@@ -386,6 +566,23 @@ function MessageRow({ sessionId, message }) {
 
 function ContextView() {
   const sid = useValue(host.state.focusedStoredSessionId)
+  return jsx(ScrollArea, {
+    className: 'h-full',
+    children: jsxs('div', {
+      // A direct style: Hermes's stylesheet only has the classes Hermes itself uses, and this width is not one.
+      className: 'mx-auto p-6', style: { maxWidth: '64rem' },
+      children: [
+        jsx('div', { className: 'mb-3 text-sm font-medium', children: 'What is sent to the AI' }),
+        jsx(PromptControl, { sid }, sid || 'new'),
+        jsx('div', { className: 'mt-8 mb-3 text-sm font-medium', children: 'This chat' }),
+        jsx(ChatDetails, {})
+      ]
+    })
+  })
+}
+
+function ChatDetails() {
+  const sid = useValue(host.state.focusedStoredSessionId)
   const usage = useValue(host.state.focusedUsage)
   const busy = useValue(host.state.busy)
   const query = useQuery({
@@ -399,8 +596,8 @@ function ContextView() {
     if (!busy && sid) query.refetch()
   }, [busy, sid])
 
-  const note = text => jsx('div', { className: 'p-6 text-sm text-(--ui-text-tertiary)', children: text })
-  if (!sid) return note('Open a chat to see its context. A brand-new chat appears here after its first message.')
+  const note = text => jsx('div', { className: 'text-sm text-(--ui-text-tertiary)', children: text })
+  if (!sid) return note('Open a chat to see its details. A brand-new chat appears here after its first message.')
   if (query.isLoading) return note('Loading…')
   if (query.error)
     return note(
@@ -434,10 +631,7 @@ function ContextView() {
     ['Last Activity', when(d.session.last_activity_at)]
   ]
 
-  return jsx(ScrollArea, {
-    className: 'h-full',
-    children: jsxs('div', {
-      className: 'mx-auto max-w-5xl p-6',
+  return jsxs('div', {
       children: [
         jsx('div', {
           className: 'grid grid-cols-2 gap-x-8 gap-y-5',
@@ -470,7 +664,7 @@ function ContextView() {
               )
             })
           }),
-        jsx(Section, { title: 'System Prompt', children: jsx(SystemPrompt, { text: d.system_prompt }) }),
+        jsx(Section, { title: 'System prompt as Hermes built it (the ticks above decide what is sent)', children: jsx(SystemPrompt, { text: d.system_prompt }) }),
         jsx(Section, {
           title: 'Raw messages',
           right: jsx('span', { className: 'text-xs text-(--ui-text-tertiary)', children: `${num(d.messages.length)} stored` }),
@@ -482,7 +676,6 @@ function ContextView() {
           })
         })
       ]
-    })
   })
 }
 

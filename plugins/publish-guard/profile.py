@@ -27,16 +27,35 @@ _PLAN_WORDS = frozenset({"paygo", "payg", "subscription", "sub", "subs", "paid",
                          "secondary", "mixed", "default", "billing", "credits", "balance", "zen", "go", "api",
                          "key", "keys", "token", "account", "admin", "user", "test", "dev", "prod", "staging"})
 _lock = threading.Lock()
-_cache: dict = {"at": 0.0, "profile": None}
+_cache: dict = {"at": 0.0, "home": "", "profile": None}
+_services_lock = threading.Lock()
+_bound_services = None
+
+
+def bind_services(services) -> None:
+    """Bind Hermes SDK Services for profile home and plugin settings lookups."""
+    global _bound_services
+    with _services_lock:
+        _bound_services = services
+    with _lock:
+        _cache.update(at=0.0, home="", profile=None)
 
 
 def hermes_home() -> Path:
-    try:
-        from hermes_constants import get_hermes_home
-
-        return Path(get_hermes_home())
-    except Exception:  # noqa: BLE001
-        return Path(os.environ.get("HERMES_HOME") or Path(os.environ.get("LOCALAPPDATA", "~")) / "hermes").expanduser()
+    with _services_lock:
+        svc = _bound_services
+    if svc is not None:
+        try:
+            return Path(svc.profile_home)
+        except Exception:  # noqa: BLE001
+            pass
+    env_home = os.environ.get("HERMES_HOME")
+    if env_home:
+        return Path(env_home).expanduser()
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        return Path(local_app) / "hermes"
+    return Path.home() / ".hermes"
 
 
 def _env_file_values(path: Path) -> dict[str, str]:
@@ -108,13 +127,19 @@ def _key_labels(home: Path) -> set[str]:
 
 
 def settings() -> dict:
-    try:
-        from hermes_cli.config import load_config
-
-        entry = ((load_config().get("plugins") or {}).get("entries") or {}).get("publish-guard") or {}
-        return entry.get("settings") or {}
-    except Exception:  # noqa: BLE001
+    with _services_lock:
+        svc = _bound_services
+    if svc is None:
         return {}
+    out: dict = {}
+    for key in ("emails", "extra_terms", "ignore_terms"):
+        try:
+            val = svc.settings.get(key, None)
+            if val is not None:
+                out[key] = val
+        except Exception:  # noqa: BLE001
+            continue
+    return out
 
 
 def build_profile(repo_dir: str | None = None) -> core.Profile:
@@ -144,13 +169,18 @@ def build_profile(repo_dir: str | None = None) -> core.Profile:
 
 def cached_profile(repo_dir: str | None = None) -> core.Profile:
     """The profile, rebuilt at most every couple of minutes (repo-specific email added each time)."""
+    cur_home = str(hermes_home())
     with _lock:
-        fresh = _cache["profile"] is not None and time.monotonic() - _cache["at"] < _TTL
+        fresh = (
+            _cache["profile"] is not None
+            and _cache["home"] == cur_home
+            and time.monotonic() - _cache["at"] < _TTL
+        )
         base = _cache["profile"] if fresh else None
     if base is None:
         base = build_profile()
         with _lock:
-            _cache.update(at=time.monotonic(), profile=base)
+            _cache.update(at=time.monotonic(), home=cur_home, profile=base)
     repo_email = gitscan.git_config(repo_dir, "user.email") if repo_dir else ""
     if repo_email and repo_email not in base.emails and not core.NOREPLY.search(repo_email):
         return core.Profile(secret_values=base.secret_values, emails=base.emails | {repo_email},

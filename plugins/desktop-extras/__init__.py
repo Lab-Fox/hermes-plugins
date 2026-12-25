@@ -1,13 +1,20 @@
-"""Desktop Extras: the agent half is empty on purpose.
+"""Desktop Extras: the agent half.
 
-The work is in ``dashboard/plugin_api.py`` (read-only routes over the session
-database, for Session Context) and ``desktop/plugin.js`` (both Desktop
-features). This file exists so the package can be listed in
-``plugins.enabled``: Hermes only imports a user plugin's backend routes once
-the plugin is enabled, so without an agent half the Context tab has nothing to
-call.
+Prompt control (``prompt_control.py``) takes the prompt parts you unticked out of each request. The rest of the
+plugin needs nothing here: Session Context is ``dashboard/plugin_api.py`` (routes over the session database) and
+``desktop/plugin.js``, Word Suggest is ``desktop/plugin.js`` alone.
 """
+
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 def register(ctx) -> None:
-    return None
+    try:
+        from . import prompt_control
+
+        ctx.register_middleware("llm_request", prompt_control.request_middleware)
+        ctx.register_hook("pre_llm_call", prompt_control.remember_message)
+    except Exception as exc:  # noqa: BLE001 - the Desktop features work without it
+        logger.warning("desktop-extras: prompt control is not available on this Hermes (%s)", exc)

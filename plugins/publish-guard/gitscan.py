@@ -192,6 +192,30 @@ def scan_history(root: str, action: core.PublishAction, profile: core.Profile, r
 _WORKING = "not committed yet"
 
 
+def scan_staged(root: str, profile: core.Profile, redact, deadline: Deadline) -> ScanResult:
+    """Scan only staged git changes (``git diff --cached``) plus commit author email."""
+    result = ScanResult(scanned="staged changes")
+    born = git(root, "rev-parse", "--verify", "-q", "HEAD", timeout=5).returncode == 0
+    if not born:
+        done = git(root, "ls-files", "--cached", "--full-name", "-z", timeout=deadline.left(10))
+        if done.returncode != 0:
+            result.error = "git could not list staged files"
+            return result
+        names = [n for n in done.stdout.decode("utf-8", "replace").split("\0") if n]
+        if names:
+            files = scan_files(names, root, profile, redact, deadline, label=f"{len(names)} staged file(s)")
+            result.findings += files.findings
+            result.incomplete = files.incomplete
+            result.scanned = files.scanned
+    else:
+        cmd = ["git", "-c", "core.quotePath=false", "-C", root, "diff", "--cached",
+               "-U0", "--no-color", "--no-ext-diff", "--no-renames"]
+        _scan_patch(cmd, root, "", profile, redact, deadline, result)
+    mail = os.environ.get("GIT_AUTHOR_EMAIL") or git_config(root, "user.email")
+    result.findings += core.check_author(mail, "staged commit author", profile)
+    return result
+
+
 def scan_pending(root: str, where: str, pending: core.PendingCommit, git_dir: str, profile: core.Profile, redact,
                  deadline: Deadline) -> ScanResult:
     """What `git commit` earlier in the same command line will record, read from the files as they are now."""
@@ -308,6 +332,11 @@ def _scan_patch(command, root, gd, profile, redact, deadline, result) -> None:
                 result.findings += core.scan_line(content, where, profile, redact, bool(core.CONFIG_EXT.search(path)))
                 line_no += 1
     finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         if proc.poll() is None:
             proc.kill()
         try:

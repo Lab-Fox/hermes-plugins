@@ -1,6 +1,6 @@
 # Desktop Extras
 
-Version 2.1.0, by Fox. Two small Hermes Desktop features in one plugin. Each has its own switch, and
+Version 2.2.0, by Fox. Two small Hermes Desktop features in one plugin. Each has its own switch, and
 turning one off leaves the other running. It replaces two older plugins: **session-context** (1.0) and the
 Desktop-only **word-suggest**.
 
@@ -19,9 +19,24 @@ Desktop-only **word-suggest**.
   more than one model served the chat, the system prompt, and every stored message, each with its full text
   shown on click. A compressed chat's totals cover all of its segments.
 
+- **What is sent to the AI** (top of the Context tab): **Send the whole prompt** is one tick for everything. Without
+  it Hermes is a plain chatbot: the AI gets only the conversation, no system prompt, no tools, no notes. **Advanced**
+  lists 16 parts of the system prompt (persona, working rules, project files, skills, memory ...), the tools and the
+  notes added to your messages, each with its size, its text and a tick. Choose for **All chats** or **This chat
+  only**; a choice for one chat wins, and follows the chat when Hermes compresses it.
+  - A change counts from the next message. Nothing in the stored chat changes, so ticking a part brings it back.
+  - Without tools, earlier tool calls and results are sent as plain text, because providers refuse them otherwise.
+  - Scheduled jobs and subagents always get everything. So do chats on the Codex app-server runtime, which do not pass
+    through the hook this uses.
+  - With a Claude plan sign-in, one line Claude requires is kept; with a ChatGPT plan sign-in, an empty prompt becomes
+    "You are a helpful assistant."
+  - If something fails, the request is sent whole and Hermes's log says so.
+  - The choice is in `plugin-data/desktop-extras/prompt_control.json`. `messages.db` beside it holds the length and a
+    hash of each message you send (never its text), to know where notes begin.
+
 It reads Hermes's own session database through the backend in `dashboard/plugin_api.py`
-(`/api/plugins/desktop-extras/session` and `/message`). It only reads: it adds no tools and changes nothing
-in a chat.
+(`/api/plugins/desktop-extras/session`, `/message` and `/prompt`). It adds no tools and changes nothing stored in
+a chat.
 
 ### Word Suggest
 
@@ -52,7 +67,7 @@ in a chat.
 
 | Switch | Default | When off |
 |---|---|---|
-| Session Context | on | The chip, the title-bar ring and the palette command are removed, and an open Context tab closes. |
+| Session Context | on | The chip and the palette command are removed, and an open Context tab closes. A prompt choice you made stays in force. |
 | Word Suggest | on | The popup, the Tab key handler, the spelling menu and the learning all stop. The message box gets its original attributes back. |
 
 Under the Word Suggest switch are its settings: how many words it has learned, with **Forget them**, and the
@@ -83,9 +98,10 @@ the old keys in place. It does this once: words the old plugin learns afterwards
 ## Layout
 
 ```
-plugin.yaml, __init__.py      agent half (empty; it lets the plugin be enabled so the backend mounts)
+plugin.yaml, __init__.py      agent half: registers prompt control
+prompt_control.py             which prompt parts are sent: naming them, the saved choice, rewriting requests
 dashboard/manifest.json       declares the backend; its "name" sets the /api/plugins/desktop-extras/ prefix
-dashboard/plugin_api.py       Session Context backend (read-only)
+dashboard/plugin_api.py       Session Context backend (read-only) and the prompt choice
 dashboard/dist/index.js       stub: the web dashboard gets no page
 desktop/plugin.js             GENERATED Desktop half; do not edit
 desktop/src/build.py          joins the sources below into desktop/plugin.js

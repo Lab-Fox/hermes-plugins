@@ -6,7 +6,7 @@ Built and used on Windows 11 with Hermes Desktop.
 | Plugin | What it does | How you use it |
 |---|---|---|
 | **Accounts** | Several API keys per model provider, switched by hand or automatically when one hits its limit. Adds free-tier providers to the model picker, NanoGPT (subscription / Pay As You Go keys), OpenCode accounts, and NanoGPT image generation. **Model settings**: context window and max output (Auto or your own number), the NanoGPT provider for a model, and temperature / top P / top K... (Default until set) | Gear icon on the plugin's card (**Settings → Plugins → Accounts**): add keys, pick the one in use, auto-switch on/off; **Model settings** underneath it. During a chat: the key menu at the bottom right of the status bar |
-| **Desktop Extras** | **Session Context**: a context meter like Hermes's own whose popover also shows the whole chat's tokens, cache, cost, speed and models, plus a tab with the system prompt and every message. **Word Suggest**: word completion and spelling fixes in the message box | Click the meter at the bottom right. Type in the message box: Tab takes a word; Up, Left/Right and Enter pick another. Gear icon for the switches |
+| **Desktop Extras** | **Session Context**: a context meter like Hermes's own whose popover also shows the whole chat's tokens, cache, cost, speed and models, plus a tab with every message, where you also choose **what is sent to the AI**: the whole prompt, single parts of it, or nothing (a plain chatbot). **Word Suggest**: word completion and spelling fixes in the message box | Click the meter at the bottom right. Type in the message box: Tab takes a word; Up, Left/Right and Enter pick another. Gear icon for the switches |
 | **NetCrawler** | Keyless web search, page reading that steps up to a real browser when needed, site crawling, structured extraction and a local searchable corpus | Nothing to do: the agent uses its `net_*` tools when it needs the web. Gear icon for crawl limits, robots.txt and a proxy |
 | **Resourceful** | Gets the agent to use what it already has: names the installed skills and tools that fit each message, and suggests a web search when it keeps failing the same way | Nothing to do. Gear icon to turn each kind of hint on or off |
 | **Publish Guard** | Checks what is about to leave your PC before the agent pushes, publishes, uploads or deploys it: your real keys, credentials and personal details block it; making something public asks you first | Nothing to do. Gear icon to add emails or words to watch for |
@@ -15,6 +15,14 @@ Version 2.0.0 merged the earlier plugins: **Accounts** replaces Provider Keys, F
 Accounts, OpenCode Accounts and NanoGPT Image; **Desktop Extras** replaces Session Context and Word
 Suggest. The old ones are kept, unmaintained, in [`archive/v1`](archive/v1); do not install them next
 to the new ones. Accounts takes over their saved keys automatically.
+
+Version 2.3.0: **Desktop Extras** (`2.2.0`) can leave out the system prompt, tools and added notes, all or part by part, for
+all chats or one. **NetCrawler** (`2.1.0`), **Publish Guard** (`1.3.0`) and **Resourceful** (`1.2.0`) are
+migrated to the Hermes v1.1+ Python SDK (`hermes_sdk`), running in `plugins.isolation: host`. NetCrawler adds
+resumable SQLite-frontier crawls (`resume_job_id`), batch `net_fetch(urls=...)`, page change detection
+(`changed` / `prev_content_hash`) and link-graph queries (`net_corpus(action="links")`); Publish Guard adds
+`--staged` scans and outbound `net_replay`/`net_probe` secret guards; **Accounts** and **Desktop Extras**
+declare `provides_middleware: [llm_request]` in `plugin.yaml`.
 
 Version 2.2.0 is tested on Hermes 1.1.1. **Publish Guard** now checks a commit made in the same command as the
 push, reads heredocs, comments and redirections the way bash does, looks into npm scripts and make targets, and
@@ -199,7 +207,9 @@ fast HTTP request and moves to a real browser (an installed Chrome or Edge, via 
 needs JavaScript or shows a consent or age gate. It follows robots.txt and keeps a per-site delay by
 default. Built on the Hermes v1.1+ Python SDK (`hermes_sdk`), it also registers an optional keyless
 `WebSearchProvider` (`web.backend: netcrawler`), `/netcrawler` slash commands, `hermes netcrawler` CLI
-subcommands, and automatic idle corpus maintenance. Respect each site's terms of use.
+subcommands, resumable crawls (`resume_job_id`), batch `net_fetch(urls=...)`, page change detection,
+link-graph queries (`net_corpus(action="links")`), and automatic idle corpus maintenance. Respect each
+site's terms of use.
 
 ## Resourceful
 
@@ -221,6 +231,7 @@ Findings block the command with masked locations; making something public asks y
 
 ```bash
 hermes publish-guard scan [path]              # check a repository yourself
+hermes publish-guard scan --staged            # check staged changes before committing
 hermes publish-guard scan --remote origin     # only what origin does not have yet
 hermes publish-guard allow <id> | list | forget <id>|--all
 ```

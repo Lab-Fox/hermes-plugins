@@ -256,6 +256,10 @@ class TurnHinter:
             self.sessions.popitem(last=False)
         return state
 
+    def forget(self, session: str) -> None:
+        if session:
+            self.sessions.pop(session, None)
+
     def hint(self, session: str, message: str, index: Index | None, features: Features,
              options: Options | None = None) -> str | None:
         options = options or Options()
@@ -518,6 +522,10 @@ class StuckTracker:
         while len(self.convs) > self.max_conversations:
             self.convs.popitem(last=False)
         return state
+
+    def forget(self, conv: str) -> None:
+        if conv:
+            self.convs.pop(conv, None)
 
     def reset(self, conv: str) -> None:
         """The agent looked something up: start counting afresh."""

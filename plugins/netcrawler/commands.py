@@ -48,7 +48,7 @@ def _status_lines(services: Services) -> list[str]:
     browser_ok = browser_rung.available()
 
     lines = [
-        f"NetCrawler v2.0.0 (profile: {services.profile})",
+        f"NetCrawler v2.1.0 (profile: {services.profile})",
         f"  Data dir:   {settings.data_dir}",
         f"  Corpus:     {stats['documents']} docs, {stats['words']:,} words, {stats['sites']} sites ({_format_bytes(stats['db_bytes'])})",
         f"  Browser:    {'ready' if browser_ok else 'missing patchright/playwright'} (channel={settings.browser_channel}, headless={settings.headless})",

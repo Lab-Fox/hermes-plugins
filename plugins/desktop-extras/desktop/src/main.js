@@ -8,7 +8,7 @@ const FEATURES = {
   sessionContext: {
     label: 'Session Context',
     description: 'A context meter in the status bar like Hermes\'s own, whose popover also shows the whole chat\'s ' +
-      'tokens, cache, cost, speed, messages and models, plus a Context tab with the system prompt and every message.',
+      'tokens, cache, cost, speed, messages and models, plus a Context tab where you choose what is sent to the AI and read every message.',
     start: scope => sessionContext.start(scope)
   },
   wordSuggest: {
@@ -59,7 +59,8 @@ function setFeature(name, on) {
 const CONTEXT_STEPS = [
   'Look at the status bar, bottom right: the meter reads like 12k/128k [███░░░░░░░] 9%.',
   'Click it for the breakdown, Compact conversation, and "This chat so far" (whole-chat tokens, cache, cost, speed, models).',
-  '"Open full details" in that popover, or the command palette → "Open Session Context", opens the Context tab: system prompt and every message.',
+  '"Open full details" in that popover, or the command palette → "Open Session Context", opens the Context tab: what is sent to the AI, the chat\'s numbers and every message.',
+  'In that tab, untick "Send the whole prompt" to make Hermes a plain chatbot, or open Advanced to leave out single parts (tools, skills, memory...). For all chats, or for one.',
   'Hermes\'s own context meter shows the same top half, so keep just one: right-click the status bar and untick "Context meter" (Hermes\'s) or "Context meter (Desktop Extras)" (this one).'
 ]
 

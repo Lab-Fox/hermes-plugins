@@ -1,13 +1,14 @@
-"""resourceful: nudge the agent to use what is installed and to look things up.
+"""resourceful v1.2.0 — Hermes v1.1+ Python SDK plugin.
 
-* A standing rule set in the system prompt (cache-safe section, frozen per session).
-* Per message: the installed skills and tools that fit the task, connectors when an app is
-  named, and a reminder to search when the message needs outside information (appended to
-  the user message, which is how Hermes keeps the prompt cache intact).
-* Per tool result: when a tool fails the same way again, a note suggesting a search for the
-  exact error (added to that result only).
+Nudges the agent to use what is already installed and to look things up:
+* A cache-safe standing rules section in the system prompt.
+* Per-turn context hints naming matching installed skills, plugin/MCP tools,
+  connectors, and web search suggestions.
+* Per-tool-result stuck detection attaching a search nudge when a tool fails
+  repeatedly, reset automatically after any research tool runs.
+* Deterministic session cleanup on ``session.close``.
 
-Everything is local word matching: no model calls, no network, nothing stored on disk.
+Local word matching only: no model calls, no network, nothing stored on disk.
 """
 
 from __future__ import annotations
@@ -15,6 +16,26 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from dataclasses import dataclass, field
+
+from hermes_sdk import (
+    HookContext,
+    Plugin,
+    Services,
+    SetupContext,
+    session,
+    tool,
+    turn,
+)
+from hermes_sdk.hooks import (
+    AddContext,
+    ReplaceResult,
+    SessionClosing,
+    ToolFinished,
+    ToolResultReady,
+    TurnInput,
+)
+from hermes_sdk.surface import PromptSession
 
 from . import resourceful_core as core
 
@@ -22,171 +43,184 @@ logger = logging.getLogger(__name__)
 
 _WEB_TOOL_ORDER = ("net_search", "web_search")
 # Always in view and used constantly: suggesting them is noise.
-_PLAIN_TOOLS = frozenset({"terminal", "read_file", "write_file", "patch", "search_files", "memory", "clarify",
-                          "todo", "todo_list", "skills_list", "skill_view", "skill_manage", "web_search",
-                          "web_extract", "tool_search", "tool_describe", "tool_call", "send_message",
-                          "manage_connections"})
-# Toolsets that are app plumbing (desktop helpers, onboarding) or always in view: never suggested.
-_QUIET_TOOLSETS = frozenset({"desktop_ui", "onboarding", "project", "catalog", "clarify", "memory", "todo", "skills",
-                             "file", "session_search"})
-_CATALOG_TTL = 300  # seconds: new skills and plugins show up within five minutes
-
-_catalog_lock = threading.Lock()
-_EMPTY_CATALOG: dict = {"at": 0.0, "index": None, "features": core.Features(), "extra_tools": []}
-_catalogs: dict[str, dict] = {}  # one per Hermes profile: each has its own skills, plugins and settings
-_state_lock = threading.Lock()  # hooks for different chats, and parallel tool calls, run on different threads
-_hinter = core.TurnHinter()
-_tracker = core.StuckTracker()
+_PLAIN_TOOLS = frozenset({
+    "terminal", "read_file", "write_file", "patch", "search_files", "memory", "clarify",
+    "todo", "todo_list", "skills_list", "skill_view", "skill_manage", "web_search",
+    "web_extract", "tool_search", "tool_describe", "tool_call", "send_message",
+    "manage_connections",
+})
+_QUIET_TOOLSETS = frozenset({
+    "desktop_ui", "onboarding", "project", "catalog", "clarify", "memory", "todo", "skills",
+    "file", "session_search", "terminal", "web", "browser", "vision", "delegation",
+    "code_execution", "cronjob", "context_engine",
+})
+_BUILTIN_TOOLSETS = _QUIET_TOOLSETS | frozenset({"computer_use", "image_gen", "desktop"})
+_CATALOG_TTL = 300.0
 
 
-def _config() -> dict:
-    try:
-        from hermes_cli.config import load_config
-
-        return load_config() or {}
-    except Exception:  # noqa: BLE001
-        return {}
-
-
-def _home() -> str:
-    try:
-        from hermes_constants import get_hermes_home
-
-        return str(get_hermes_home())
-    except Exception:  # noqa: BLE001
-        return ""
+@dataclass
+class _Catalog:
+    at: float = 0.0
+    index: core.Index | None = None
+    features: core.Features = field(default_factory=core.Features)
+    extra_tools: list[core.Item] = field(default_factory=list)
 
 
-def _options() -> core.Options:
-    """The plugin's settings (gear icon on its card), read on every turn so a change works at once."""
-    entry = ((_config().get("plugins") or {}).get("entries") or {}).get("resourceful") or {}
-    saved = entry.get("settings") if isinstance(entry, dict) else None
-    saved = saved if isinstance(saved, dict) else {}
-    never = saved.get("never_suggest")
-    return core.Options(suggest=not _off(saved.get("suggest_installed", True)),
-                        search=not _off(saved.get("suggest_search", True)),
-                        stuck=not _off(saved.get("stuck_notes", True)),
-                        never=frozenset(str(n).strip().lower() for n in (never if isinstance(never, list) else [])))
+class _ResourcefulState:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._catalog = _Catalog()
+        self.hinter = core.TurnHinter()
+        self.tracker = core.StuckTracker()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._catalog = _Catalog()
+            self.hinter = core.TurnHinter()
+            self.tracker = core.StuckTracker()
+
+    def catalog(self, services: Services) -> _Catalog:
+        with self._lock:
+            if self._catalog.index is not None and time.monotonic() - self._catalog.at < _CATALOG_TTL:
+                return self._catalog
+
+        items: list[core.Item] = []
+        try:
+            for sk in services.skills():
+                if sk.enabled and sk.name:
+                    items.append(core.Item("skill", sk.name, sk.description or "", sk.category or ""))
+        except Exception as exc:
+            logger.debug("resourceful: skills catalog unavailable: %s", exc)
+
+        tools: list[core.Item] = []
+        extra_tools: list[core.Item] = []
+        names: set[str] = set()
+        try:
+            inv = services.inventory()
+            for entry in inv.tools:
+                names.add(entry.name)
+                if entry.name in _PLAIN_TOOLS or entry.toolset in _QUIET_TOOLSETS:
+                    continue
+                item = core.Item("tool", entry.name, entry.description or "")
+                tools.append(item)
+                if entry.toolset not in _BUILTIN_TOOLSETS or entry.name.startswith("mcp_"):
+                    extra_tools.append(item)
+        except Exception as exc:
+            logger.debug("resourceful: tool inventory unavailable: %s", exc)
+
+        features = core.Features(
+            web_tools=tuple(n for n in _WEB_TOOL_ORDER if n in names),
+            tool_search=("tool_search" in names),
+            connectors=("manage_connections" in names),
+        )
+        fresh = _Catalog(
+            at=time.monotonic(),
+            index=core.Index(items + tools),
+            features=features,
+            extra_tools=extra_tools,
+        )
+        with self._lock:
+            self._catalog = fresh
+        return fresh
 
 
-def _off(value) -> bool:
+_STATE = _ResourcefulState()
+plugin = Plugin()
+
+
+def _off(value: object) -> bool:
     return value is False or str(value).strip().lower() in ("false", "off", "0", "no", "disabled")
 
 
-def _tool_is_usable(registry, entry) -> bool:
-    """The tool's own availability check, not just its toolset's."""
+def _options(services: Services) -> core.Options:
     try:
-        return bool(registry.get_definitions({entry.name}, quiet=True))
-    except Exception:  # noqa: BLE001
-        return False
+        suggest = services.settings.get("suggest_installed", True)
+        search = services.settings.get("suggest_search", True)
+        stuck = services.settings.get("stuck_notes", True)
+        never = services.settings.get("never_suggest", [])
+    except Exception:
+        return core.Options()
+    return core.Options(
+        suggest=not _off(suggest),
+        search=not _off(search),
+        stuck=not _off(stuck),
+        never=frozenset(str(n).strip().lower() for n in (never if isinstance(never, list) else [])),
+    )
 
 
-def _load_catalog() -> dict:
-    """Skills, tools and features of the current profile, rebuilt at most every few minutes."""
-    home = _home()
-    with _catalog_lock:
-        known = _catalogs.get(home)
-        if known is not None and time.monotonic() - known["at"] < _CATALOG_TTL:
-            return known
-    items: list[core.Item] = []
+def _render_rules(_session: PromptSession, services: Services) -> str:
+    cat = _STATE.catalog(services)
+    return core.standing_rules(cat.features, cat.extra_tools)
+
+
+plugin.system_prompt_section("resourceful.rules", _render_rules, max_chars=3000)
+
+
+@plugin.setup
+def setup(ctx: SetupContext) -> None:
+    _STATE.clear()
+    ctx.on_cleanup(_STATE.clear)
+
+
+@plugin.on(turn.before_start)
+def on_turn_start(ctx: HookContext, event: TurnInput) -> AddContext | None:
+    raw = event.user_message
+    if not isinstance(raw, str):
+        parts = raw if isinstance(raw, list) else []
+        raw = " ".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
     try:
-        from tools.skills_tool import find_all_skills
-
-        for skill in find_all_skills(skip_disabled=True):
-            if skill.get("name"):
-                items.append(core.Item("skill", str(skill["name"]), str(skill.get("description") or ""),
-                                       str(skill.get("category") or "")))
-    except Exception as exc:  # noqa: BLE001 -- hints are optional; never break a turn
-        logger.debug("resourceful: skill catalog unavailable: %s", exc)
-
-    tools: list[core.Item] = []
-    extra_tools: list[core.Item] = []  # plugin and MCP tools: the ones most often deferred and forgotten
-    names: set[str] = set()
-    try:
-        from tools.registry import registry
-
-        for entry in registry.get_all_entries():
-            if not _tool_is_usable(registry, entry):
-                continue
-            names.add(entry.name)
-            if entry.name in _PLAIN_TOOLS or entry.toolset in _QUIET_TOOLSETS:
-                continue
-            item = core.Item("tool", entry.name,
-                             entry.description or str((entry.schema or {}).get("description") or ""))
-            tools.append(item)
-            try:
-                scope = registry.plugin_scope_for_callable(entry.handler)
-            except Exception:  # noqa: BLE001
-                scope = None
-            if scope or entry.name.startswith("mcp_"):
-                extra_tools.append(item)
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("resourceful: tool registry unavailable: %s", exc)
-
-    config = _config()
-    tool_cfg = config.get("tools") or {}
-    tool_search = not _off((tool_cfg.get("tool_search") or {}).get("enabled", "auto"))
-    connectors = ("manage_connections" in names
-                  and not _off((tool_cfg.get("connectors") or {}).get("enabled", True))
-                  and not _off((config.get("nous") or {}).get("guest", True)))
-    features = core.Features(web_tools=tuple(n for n in _WEB_TOOL_ORDER if n in names),
-                             tool_search=tool_search, connectors=connectors)
-    index = core.Index(items + tools)
-    fresh = {"at": time.monotonic(), "index": index, "features": features, "extra_tools": extra_tools}
-    with _catalog_lock:
-        _catalogs[home] = fresh
-    return fresh
-
-
-def _rules(_session_info) -> str:
-    catalog = _load_catalog()
-    return core.standing_rules(catalog["features"], catalog["extra_tools"])
-
-
-def _on_turn(session_id: str = "", user_message="", **_kwargs):
-    if not isinstance(user_message, str):
-        # A multimodal turn: hint on its text parts.
-        parts = user_message if isinstance(user_message, list) else []
-        user_message = " ".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
-    try:
-        options = _options()
+        options = _options(ctx.services)
         if not (options.suggest or options.search):
             return None
-        catalog = _load_catalog()
-        with _state_lock:
-            text = _hinter.hint(session_id or "", user_message, catalog["index"], catalog["features"], options)
-    except Exception as exc:  # noqa: BLE001
+        cat = _STATE.catalog(ctx.services)
+        with _STATE._lock:
+            text = _STATE.hinter.hint(
+                str(event.session_id or ""), raw, cat.index, cat.features, options
+            )
+    except Exception as exc:
         logger.debug("resourceful: turn hint failed: %s", exc)
         return None
-    return {"context": text} if text else None
+    return AddContext(text) if text else None
 
 
-def _on_tool_result(tool_name: str = "", args=None, result="", conversation_id: str = "", session_id: str = "",
-                    status: str = "", error_message: str = "", **_kwargs):
-    if not isinstance(result, str):
+@plugin.on(tool.transform_result)
+def on_tool_result(ctx: HookContext, event: ToolResultReady) -> ReplaceResult | None:
+    if not isinstance(event.result, str):
         return None
     try:
-        with _state_lock:
-            nudge = _tracker.observe(conversation_id or session_id or "", tool_name or "",
-                                     args if isinstance(args, dict) else {}, result, status or "",
-                                     error_message or "", _catalogs.get(_home(), _EMPTY_CATALOG)["features"].web_tools)
-        if nudge and not _options().stuck:
+        web_tools = _STATE.catalog(ctx.services).features.web_tools
+        conv = str(event.conversation_id or event.session_id or "")
+        args = dict(event.args) if isinstance(event.args, dict) else {}
+        with _STATE._lock:
+            nudge = _STATE.tracker.observe(
+                conv,
+                event.tool_name or "",
+                args,
+                event.result,
+                str(event.status or ""),
+                str(event.error_message or ""),
+                web_tools,
+            )
+        if nudge and not _options(ctx.services).stuck:
             nudge = None
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.debug("resourceful: stuck check failed: %s", exc)
         return None
-    return core.attach(result, nudge) if nudge else None
+    return ReplaceResult(core.attach(event.result, nudge)) if nudge else None
 
 
-def _on_post_tool_call(tool_name: str = "", conversation_id: str = "", session_id: str = "", **_kwargs):
-    # tool_search and tool_describe skip transform_tool_result, so the "looked it up" reset happens here.
-    if tool_name in core.RESEARCH_TOOLS:
-        with _state_lock:
-            _tracker.reset(conversation_id or session_id or "")
+@plugin.on(tool.finished)
+def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
+    if event.tool_name in core.RESEARCH_TOOLS:
+        conv = str(event.conversation_id or event.session_id or "")
+        with _STATE._lock:
+            _STATE.tracker.reset(conv)
 
 
-def register(ctx) -> None:
-    ctx.register_system_prompt_section("resourceful.rules", _rules, position="after_memory", max_chars=3000)
-    ctx.register_hook("pre_llm_call", _on_turn)
-    ctx.register_hook("transform_tool_result", _on_tool_result)
-    ctx.register_hook("post_tool_call", _on_post_tool_call)
+@plugin.on(session.close)
+def on_session_close(ctx: HookContext, event: SessionClosing) -> None:
+    sid = str(event.session_id or "")
+    if sid:
+        with _STATE._lock:
+            _STATE.hinter.forget(sid)
+            _STATE.tracker.forget(sid)

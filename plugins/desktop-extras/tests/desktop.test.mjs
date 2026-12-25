@@ -150,7 +150,7 @@ const STUBS = {
   '@hermes/plugin-sdk': `
     export const atom = value => ({ get: () => value, set: next => { value = next } })
     export const useValue = store => store.get()
-    export const useQuery = () => ({ isLoading: true })
+    export const useQuery = () => ({ isLoading: true }), useQueryClient = () => ({ setQueryData: () => {}, invalidateQueries: () => {} })
     export const host = { state: {}, composer: {}, notify: () => {}, openWorkspace: () => () => {} }
     export const Button = 'Button', CopyButton = 'CopyButton', ScrollArea = 'ScrollArea', ToggleRow = 'ToggleRow'
   `,
@@ -301,4 +301,13 @@ test('plugin.js: spelling fixes can be turned off, and "Add to my words" stays',
   ;(await loadPlugin()).register(ctx)
   const items = ctx.contributions.get('words-spelling').data.items({ word: 'recieve' })
   assert.deepEqual(items.map(item => item.label), ['Add "recieve" to my words'])
+})
+
+test('plugin.js: the Context tab opens before the first message, and the build has the prompt checklist', async () => {
+  const { ctx } = boot()
+  ;(await loadPlugin()).register(ctx)
+  const source = readFileSync(PLUGIN, 'utf8')
+  assert.match(source, /Send the whole prompt/)
+  assert.match(source, /useQueryClient/)
+  assert.ok(ctx.contributions.get('context-open').data.run)
 })

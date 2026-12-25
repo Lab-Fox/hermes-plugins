@@ -274,7 +274,7 @@ def join_path(base: str, path: str) -> str:
         return base
     if re.match(r"^([A-Za-z]:[\\/]|[\\/]|~)", path):
         return path
-    return f"{base.rstrip(chr(47) + chr(92))}/{path}" if base else path
+    return f"{base.rstrip('/\\\\')}/{path}" if base else path
 
 
 _GIT_MAKES_COMMITS = {"commit", "am", "cherry-pick", "commit-tree", "fast-import"}
@@ -385,7 +385,7 @@ def _handed_on(words: list[str], seg, before, cwd: str, read_script, line: _Line
         if seg.stdin is not None:
             return seg.stdin  # bash <<EOF
         if before and before[0].piped and before[1][:1] and before[1][0] in ("echo", "printf", "write-output"):
-            return "\n".join(before[1][1:])  # echo "git push" | bash
+            return "\n".join(before[1][1:])  # piped output from echo/printf into a shell
         if before and before[0].piped and before[1][:1] == ["cat"] and len(before[1]) == 2:
             return read(before[1][1])
     if head in ("source", ".", "&") and len(words) > 1:
@@ -886,6 +886,10 @@ _ASSIGN = re.compile(
     r"(?i)([\w.\-\[\]\"']*?(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|passwd|pwd|client[_-]?secret|"
     r"access[_-]?key|private[_-]?key|auth[_-]?key|bearer|credential)[\w.\-\]\"']*)\s*(?::=|=>|[:=])\s*"
     r"[rbuf]?([\"'`])([^\"'`\s]{12,})\2")
+_CONFIG_ASSIGN = re.compile(
+    r"(?i)([\w.\-\[\]\"']*?(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|passwd|pwd|client[_-]?secret|"
+    r"access[_-]?key|private[_-]?key|auth[_-]?key|bearer|credential)[\w.\-\]\"']*)\s*[:=]\s*"
+    r"([^\s\"'`#,;{}()\[\]]{12,})")
 _ENV_VALUE = re.compile(r"(?:[:=]\s*)([\"']?)([^\"'\s#]+)\1")
 
 
@@ -949,6 +953,7 @@ def scrub(text: str, profile: Profile, redact=None) -> str:
             out = re.sub(r"[A-Za-z0-9_\-]{20,}", "…", out)
     out = _PRIVATE_KEY.sub("-----BEGIN … PRIVATE KEY-----", out)
     out = _ASSIGN.sub(lambda m: f"{m.group(1)}=«…»", out)
+    out = _CONFIG_ASSIGN.sub(lambda m: f"{m.group(1)}=«…»" if _looks_random(m.group(2)) else m.group(0), out)
     if profile._email_re is not None:
         out = profile._email_re.sub(lambda m: mask(m.group(0).split("@")[0]) + "@…", out)
     if profile._home_re is not None:
@@ -1008,10 +1013,18 @@ def scan_line(line: str, where: str, profile: Profile, redact=None, config_like:
         for match in _ASSIGN.finditer(window):
             value = match.group(3)
             if _looks_random(value):
-                found.append(Finding(BLOCK, "secret", where, f"a hard-coded {match.group(1).strip(chr(34) + chr(39))[:30]}",
+                found.append(Finding(BLOCK, "secret", where, f"a hard-coded {match.group(1).strip('\"\'')[:30]}",
                                      show(), profile.key(value)))
                 secret_found = True
                 break
+        if not secret_found and config_like:
+            for match in _CONFIG_ASSIGN.finditer(window):
+                value = match.group(2)
+                if _looks_random(value):
+                    found.append(Finding(BLOCK, "secret", where, f"a hard-coded {match.group(1).strip('\"\'')[:30]}",
+                                         show(), profile.key(value)))
+                    secret_found = True
+                    break
         if secret_found:
             break
         # 3. Anything Hermes's own redactor recognises.

@@ -1,7 +1,8 @@
 name: publish-guard
 label: Publish Guard
 kind: standalone
-version: 1.2.0
+version: 1.3.0
+requires_hermes: ">=1.1.0"
 author: Fox
 description: >
   Keeps your secrets out of anything Hermes publishes. Nothing to do once it is

@@ -7,111 +7,153 @@ the in-chat check can go ahead (for 7 days, or until any commit changes).
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
+from typing import Mapping
+
+from hermes_sdk import CliArgument, CliContext, CliResult, Plugin
+from hermes_sdk.commands import CliValue
 
 from . import allowlist, gitscan
 from . import guard_core as core
 from . import profile as profiles
 
-
-def setup_parser(parser) -> None:
-    sub = parser.add_subparsers(dest="guard_action")
-    scan = sub.add_parser("scan", help="Scan what a push would send (default: current folder, default remote)")
-    scan.add_argument("path", nargs="?", default=".")
-    scan.add_argument("--remote", default="", help="Only check commits this remote lacks (quicker; not recorded "
-                      "as verified). Default: the whole history")
-    scan.add_argument("--files", action="store_true", help="Scan the files in the folder instead of git history")
-    allow = sub.add_parser("allow", help="Allow one finding by its id (it will no longer block)")
-    allow.add_argument("finding_id")
-    allow.add_argument("--reason", default="")
-    sub.add_parser("list", help="Show allowed findings")
-    forget = sub.add_parser("forget", help="Stop allowing a finding (or --all)")
-    forget.add_argument("finding_id", nargs="?")
-    forget.add_argument("--all", action="store_true")
+commands_plugin = Plugin()
 
 
-def _redactor():
-    try:
-        from agent.redact import redact_sensitive_text
-    except Exception:  # noqa: BLE001
-        return None
-    return lambda text, code_file=False: redact_sensitive_text(text, force=True, code_file=code_file)
+def _redactor(ctx: CliContext):
+    def redact(text: str, code_file: bool = False) -> str:
+        try:
+            return ctx.services.redaction.redact(text)
+        except Exception:  # noqa: BLE001
+            return text
+    return redact
 
 
-def _confirm(question: str) -> bool:
-    if not sys.stdin.isatty():
-        print("Run this in your own terminal: it needs your confirmation.", file=sys.stderr)
-        return False
-    return input(f"{question} Type yes to confirm: ").strip().lower() == "yes"
-
-
-def handle(args) -> int:
-    action = getattr(args, "guard_action", None) or "list"
-    if action == "scan":
-        return _scan(args)
-    if action == "allow":
-        finding_id = args.finding_id.strip().lower()
-        if not _confirm(f"Allow finding {finding_id} to be published from now on?"):
-            print("Nothing changed.")
-            return 1
-        allowlist.allow(finding_id, args.reason)
-        print(f"Allowed {finding_id}. Every other finding still blocks.")
-        return 0
-    if action == "forget":
-        if not args.finding_id and not args.all:
-            print("Give a finding id, or --all.", file=sys.stderr)
-            return 1
-        count = allowlist.forget(None if args.all else args.finding_id.strip().lower())
-        print(f"Stopped allowing {count} finding(s).")
-        return 0
-    data = allowlist.load()
-    if not data:
-        print("No findings are allowed. Everything publish-guard finds will block.")
-    for finding_id, info in sorted(data.items()):
-        print(f"  {finding_id}  allowed {info.get('allowed_at', '?')}  {info.get('reason', '')}")
-    return 0
-
-
-def _scan(args) -> int:
-    folder = str(Path(args.path).resolve())
-    redact = _redactor()
+@commands_plugin.cli_command(
+    "publish-guard scan",
+    description="Scan what a push would send (default: current folder, whole history)",
+    arguments=(
+        CliArgument("path", optional=True, default=".", help="Repository or folder path (default .)"),
+        CliArgument("--remote", default="", help="Only check commits this remote lacks (quicker; not recorded as verified)"),
+        CliArgument("--files", flag=True, help="Scan files in the folder instead of git history"),
+        CliArgument("--staged", flag=True, help="Scan only staged git changes (fast pre-commit check)"),
+    ),
+)
+def cli_scan(ctx: CliContext, args: Mapping[str, CliValue]) -> str | CliResult:
+    profiles.bind_services(ctx.services)
+    folder = str(Path(str(args.get("path") or ".")).resolve())
+    remote = str(args.get("remote") or "")
+    scan_files_flag = bool(args.get("files"))
+    staged_flag = bool(args.get("staged"))
+    redact = _redactor(ctx)
     deadline = gitscan.Deadline(600)
     root = None
-    if args.files:
+
+    if scan_files_flag:
         prof = profiles.build_profile(gitscan.repo_root(folder))
         files, how = gitscan.package_files(folder, "", deadline)
         result = gitscan.scan_files(files, folder, prof, redact, deadline, label=f"{len(files)} file(s): {how}")
+    elif staged_flag:
+        root = gitscan.repo_root(folder)
+        if not root:
+            return CliResult(f"{folder} is not inside a git repository.", 1)
+        prof = profiles.build_profile(root)
+        result = gitscan.scan_staged(root, prof, redact, deadline)
     else:
         root = gitscan.repo_root(folder)
         if not root:
-            print(f"{folder} is not inside a git repository. Use --files to scan the folder's files.",
-                  file=sys.stderr)
-            return 1
+            return CliResult(
+                f"{folder} is not inside a git repository. Use --files to scan the folder's files.",
+                1,
+            )
         prof = profiles.build_profile(root)
-        whole = not args.remote
-        push = core.PublishAction("git-push" if args.remote else "gh-visibility", "git push", root,
-                                  pushes_history=True, remote=args.remote, full_history=whole, with_tags=True)
+        whole = not remote
+        push = core.PublishAction(
+            "git-push" if remote else "gh-visibility",
+            "git push",
+            root,
+            pushes_history=True,
+            remote=remote,
+            full_history=whole,
+            with_tags=True,
+        )
         result = gitscan.scan_history(root, push, prof, redact, deadline)
+
     if result.error:
-        print(f"Could not scan: {result.error}", file=sys.stderr)
-        return 1
+        return CliResult(f"Could not scan: {result.error}", 1)
+
     allowed = allowlist.load()
     findings = {f.id: f for f in result.findings}
-    print(f"Scanned {result.scanned}." + (f" Incomplete: {result.incomplete}." if result.incomplete else ""))
+    lines = [
+        f"Scanned {result.scanned}." + (f" Incomplete: {result.incomplete}." if result.incomplete else "")
+    ]
     for f in findings.values():
         tag = "allowed" if f.id in allowed else f.level
-        print(f"  [{f.id}] {tag:<7} {f.where} — {f.detail}" + (f": {f.excerpt}" if f.excerpt else ""))
+        lines.append(f"  [{f.id}] {tag:<7} {f.where} — {f.detail}" + (f": {f.excerpt}" if f.excerpt else ""))
+
     blocking = [f for f in findings.values() if f.level == core.BLOCK and f.id not in allowed]
     if blocking:
-        print(f"{len(blocking)} finding(s) would block a push.")
-        return 1
+        lines.append(f"{len(blocking)} finding(s) would block a push.")
+        return CliResult("\n".join(lines), 1)
     if result.incomplete:
-        print("The scan did not finish, so nothing was recorded.")
-        return 1
-    if root and not args.remote and result.state_key and sys.stdin.isatty():
+        lines.append("The scan did not finish, so nothing was recorded.")
+        return CliResult("\n".join(lines), 1)
+    if root and not remote and not staged_flag and result.state_key and ctx.interactive:
         allowlist.verify(result.state_key)
-        print("Nothing private found. Recorded as verified: a push of exactly this state can go ahead.")
+        lines.append("Nothing private found. Recorded as verified: a push of exactly this state can go ahead.")
     else:
-        print("Nothing private found.")
-    return 0
+        lines.append("Nothing private found.")
+    return "\n".join(lines)
+
+
+@commands_plugin.cli_command(
+    "publish-guard allow",
+    description="Allow one finding by its id (it will no longer block)",
+    arguments=(
+        CliArgument("finding_id", help="Finding id to allow"),
+        CliArgument("--reason", default="", help="Optional note explaining why it is safe"),
+    ),
+)
+def cli_allow(ctx: CliContext, args: Mapping[str, CliValue]) -> str | CliResult:
+    profiles.bind_services(ctx.services)
+    finding_id = str(args.get("finding_id") or "").strip().lower()
+    reason = str(args.get("reason") or "")
+    if not ctx.interactive or ctx.ui is None:
+        return CliResult("Run this in your own terminal: it needs your confirmation.", 1)
+    if not ctx.ui.confirm(f"Allow finding {finding_id} to be published from now on?", default=False):
+        return CliResult("Nothing changed.", 1)
+    allowlist.allow(finding_id, reason)
+    return f"Allowed {finding_id}. Every other finding still blocks."
+
+
+@commands_plugin.cli_command(
+    "publish-guard list",
+    description="Show allowed findings",
+)
+def cli_list(ctx: CliContext, args: Mapping[str, CliValue]) -> str:
+    profiles.bind_services(ctx.services)
+    data = allowlist.load()
+    if not data:
+        return "No findings are allowed. Everything publish-guard finds will block."
+    return "\n".join(
+        f"  {fid}  allowed {info.get('allowed_at', '?')}  {info.get('reason', '')}"
+        for fid, info in sorted(data.items())
+    )
+
+
+@commands_plugin.cli_command(
+    "publish-guard forget",
+    description="Stop allowing a finding (or --all)",
+    arguments=(
+        CliArgument("finding_id", optional=True, default="", help="Finding id to remove"),
+        CliArgument("--all", flag=True, help="Clear every allowed finding"),
+    ),
+)
+def cli_forget(ctx: CliContext, args: Mapping[str, CliValue]) -> str | CliResult:
+    profiles.bind_services(ctx.services)
+    fid = str(args.get("finding_id") or "").strip().lower()
+    clear_all = bool(args.get("all"))
+    if not fid and not clear_all:
+        return CliResult("Give a finding id, or --all.", 1)
+    count = allowlist.forget(None if clear_all else fid)
+    return f"Stopped allowing {count} finding(s)."

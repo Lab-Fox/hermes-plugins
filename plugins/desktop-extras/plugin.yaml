@@ -1,7 +1,7 @@
 name: desktop-extras
 label: Desktop Extras
 kind: standalone
-version: 2.1.0
+version: 2.2.0
 author: Fox
 description: >
   Two extras for the Desktop app. Nothing to type in a terminal: everything is
@@ -9,11 +9,16 @@ description: >
   → Desktop Extras, which has a switch and a how-to for each).
   SESSION CONTEXT: click the context meter at the bottom right of the status bar
   to see what fills the context window, compact the chat, and the whole chat's
-  tokens, cache, cost, speed and models; "Open full details" shows the system
-  prompt and every message. Keep one meter: right-click the status bar to hide
+  tokens, cache, cost, speed and models; "Open full details" opens a tab with
+  every message, and with WHAT IS SENT TO THE AI: untick "Send the whole prompt"
+  to make Hermes a plain chatbot, or open Advanced to leave out single parts
+  (tools, skills, memory...), for all chats or one. Keep one meter: right-click the status bar to hide
   Hermes's own "Context meter" or this one.
   WORD SUGGEST: just type in the message box. Tab takes the first suggestion;
   Up, then Left/Right and Enter, picks another; right-click a word for spelling
-  fixes. Adds no tools and changes nothing in a chat.
+  fixes. Adds no tools.
 provides_tools: []
-provides_hooks: []
+provides_hooks:
+  - pre_llm_call
+provides_middleware:
+  - llm_request

@@ -16,11 +16,14 @@ gateway's event loop.
 
 from __future__ import annotations
 
+import importlib.util
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel
 
 router = APIRouter()
 
@@ -178,3 +181,66 @@ def session(id: str = Query(..., min_length=1, max_length=200)):  # noqa: A002 -
 @router.get("/message")
 def message(session: str = Query(..., min_length=1, max_length=200), id: int = Query(...)):  # noqa: A002
     return _with_store(message_detail, session, id)
+
+
+# ── Prompt control: which parts of the prompt are sent ───────────────────────
+
+
+def _prompt_control():
+    """prompt_control.py from the plugin's folder. Hermes loads this file on its own, so there is no package to
+    import it from; both copies read the same settings file."""
+    name = "_desktop_extras_prompt_control"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent.parent / "prompt_control.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
+def _stored_prompt(session_id: str) -> str:
+    """The system prompt Hermes built for this chat, or '' for a chat that has not started."""
+    try:
+        return _with_store(lambda store: _lineage(store, session_id)[-1].get("system_prompt") or "")
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            return ""
+        raise
+
+
+def build_prompt_state(session_id: str = "") -> dict[str, Any]:
+    pc = _prompt_control()
+    own, rule = pc.rule_for(session_id)
+    prompt = _stored_prompt(session_id) if session_id else ""
+    return {"own": own, "rule": {**rule, "off_now": sorted(pc.parts_off(rule))}, "all": pc.load_settings()["all"],
+            "known": bool(prompt), "parts": pc.describe(prompt)}
+
+
+class PromptBody(BaseModel):
+    session: str = ""          # the chat the page shows
+    scope: str = "all"         # all | chat
+    send: str = "all"          # all | none | custom
+    off: list[str] = []
+    reset: bool = False        # scope chat: follow the "All chats" choice again
+
+
+@router.get("/prompt")
+def prompt_state(session: str = Query("", max_length=200)):
+    return build_prompt_state(session)
+
+
+@router.post("/prompt")
+def save_prompt_state(body: PromptBody):
+    if body.scope not in ("all", "chat") or (body.scope == "chat" and not body.session):
+        raise HTTPException(status_code=400, detail="Open a chat first to choose for that chat only.")
+    pc = _prompt_control()
+    try:
+        pc.save_rule(None if body.reset and body.scope == "chat" else {"send": body.send, "off": body.off},
+                     body.session if body.scope == "chat" else "")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return build_prompt_state(body.session)
