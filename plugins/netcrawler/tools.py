@@ -7,6 +7,7 @@ a JSON string with ``{"ok": bool, ...}`` and never raises uncaught exceptions.
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import re
@@ -260,7 +261,9 @@ class NetCorpusParams(_PermissiveParams):
 class NetApiParams(_PermissiveParams):
     url: str = Field(..., description="Site root, any page on the site, or a JSON endpoint.")
     endpoint: str = Field("", description="Explicit API collection URL; skips discovery.")
-    kind: Literal["auto", "wp", "json"] = Field("auto", description="Dialect hint (default auto).")
+    kind: Literal["auto", "wp", "json", "feed"] = Field(
+        "auto", description="Dialect hint: auto, wp, json, or feed (RSS/Atom) (default auto)."
+    )
     items_path: str = Field(
         "",
         description="Dotted path to the record list, e.g. 'data.items'. Auto-detected by default.",
@@ -380,6 +383,18 @@ class NetProbeParams(_PermissiveParams):
 
 
 # ------------------------------------------------------------------- net_fetch
+def _diff_summary(old_text: str, new_text: str, max_chars: int = 1500) -> dict[str, Any]:
+    old_lines = (old_text or "").splitlines()
+    new_lines = (new_text or "").splitlines()
+    diff_lines = list(difflib.unified_diff(old_lines, new_lines, fromfile="previous", tofile="current", n=1, lineterm=""))
+    added = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+    removed = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+    preview = "\n".join(diff_lines)
+    if len(preview) > max_chars:
+        preview = preview[:max_chars] + "\n... [diff truncated]"
+    return {"added_lines": added, "removed_lines": removed, "preview": preview}
+
+
 def _fetch_single(
     rt: NetCrawlerRuntime,
     raw_url: str,
@@ -432,7 +447,11 @@ def _fetch_single(
         doc["fit_markdown"] = prune_to_markdown(result.text, params.query)
 
     saved: dict[str, Any] = {"id": 0, "new": False, "changed": False, "prev_content_hash": ""}
+    prev_text = ""
     if params.save:
+        existing = rt.corpus().get_doc(url=doc.get("final_url") or doc.get("url") or url)
+        if existing:
+            prev_text = existing.get("markdown") or existing.get("text") or ""
         saved = rt.corpus().upsert_doc(doc)
 
     payload: dict[str, Any] = {
@@ -459,6 +478,8 @@ def _fetch_single(
     }
     if saved.get("changed") and saved.get("prev_content_hash"):
         payload["prev_content_hash"] = saved["prev_content_hash"]
+        if prev_text:
+            payload["diff_summary"] = _diff_summary(prev_text, doc.get("markdown") or doc.get("text") or "")
     if params.query and doc.get("fit_markdown"):
         payload["fit_markdown"] = compact(doc["fit_markdown"], params.max_chars)
     return payload
@@ -990,7 +1011,8 @@ def net_api(ctx: ToolCall, params: NetApiParams) -> str:
 
         with rt.ladder(settings) as ladder:
             if forced:
-                candidates = [api_mod.Endpoint(url=forced, kind="wp" if params.kind == "wp" else "json")]
+                forced_kind = params.kind if params.kind in ("wp", "feed") else "json"
+                candidates = [api_mod.Endpoint(url=forced, kind=forced_kind)]
                 attempts: list[dict[str, Any]] = [{"candidate": forced, "forced": True, "ok": True}]
             else:
                 candidates, attempts = api_mod.discover(ladder, url, params.kind)

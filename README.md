@@ -16,6 +16,17 @@ Accounts, OpenCode Accounts and NanoGPT Image; **Desktop Extras** replaces Sessi
 Suggest. The old ones are kept, unmaintained, in [`archive/v1`](archive/v1); do not install them next
 to the new ones. Accounts takes over their saved keys automatically.
 
+Version 2.4.0: **NetCrawler** (`2.2.0`) adds `/llms.txt` crawl seeding, RSS/Atom feed harvesting (`net_api(kind="feed")`),
+unified `diff_summary` on changed `net_fetch` pages, and `/netcrawler search <query>`. **Publish Guard** (`1.4.0`) adds
+built-in cloud/AI vendor token detection, `docker push` / `rsync` / `scp` upload checks, `ignore_paths` globs (real `.env`
+keys stay blocked everywhere), and `/publish-guard status|list`. **Resourceful** (`1.3.0`) adds targeted local recovery tips
+for repeated failure classes and `/resourceful status`. **Accounts** (`2.3.0`) follows Desktop's live composer model on
+untitled/switched chats, scopes all queries by profile, adds sampling presets (`Balanced`/`Creative`/`Deterministic`) and
+status-bar quick shortcuts (`Check NanoGPT quota`, `Model settings…`, `Manage API keys…`). **Desktop Extras** (`2.3.0`)
+adds one-click Prompt Control presets (`Full Agent`, `Lean Coding`, `Chat + Memory`, `Plain Chatbot`), message role/search
+filtering, Markdown summary copy, and profile-scoped queries. `install.ps1` / `install.sh` now keep extra Hermes profiles
+(`profiles/*/plugins/`) in sync automatically.
+
 Version 2.3.0: **Desktop Extras** (`2.2.0`) can leave out the system prompt, tools and added notes, all or part by part, for
 all chats or one. **NetCrawler** (`2.1.0`), **Publish Guard** (`1.3.0`) and **Resourceful** (`1.2.0`) are
 migrated to the Hermes v1.1+ Python SDK (`hermes_sdk`), running in `plugins.isolation: host`. NetCrawler adds

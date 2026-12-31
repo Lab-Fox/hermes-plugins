@@ -32,6 +32,7 @@ from .config import Settings
 from .extract import extract_document, hamming, relevance_terms
 from .fetch import Ladder
 from .filters import prune_to_markdown
+from .llmstxt import discover_llms_txt
 from .robots import RobotsRules
 from .sitemap import candidate_sitemap_urls, looks_like_sitemap, parse_sitemap, origin
 from .store import Corpus
@@ -259,6 +260,19 @@ class CrawlJob:
                 if added >= budget:
                     break
         logger.info("sitemap seeding added %d urls for %s", added, self.options.seed)
+
+        # Also check /llms.txt (curated Markdown doc index on modern docs/API sites).
+        llms = discover_llms_txt(self.ladder, self.options.seed)
+        if llms:
+            llms_added = 0
+            for item in llms.links:
+                if added >= budget:
+                    break
+                if self.add(item["url"], depth=1, anchor=f"llms.txt {item.get('title') or ''}".strip()):
+                    added += 1
+                    llms_added += 1
+            if llms_added:
+                logger.info("llms.txt seeding added %d urls for %s", llms_added, self.options.seed)
         return added
 
     # ------------------------------------------------------------- adaptive

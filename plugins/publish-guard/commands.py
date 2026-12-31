@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Mapping
 
-from hermes_sdk import CliArgument, CliContext, CliResult, Plugin
+from hermes_sdk import CliArgument, CliContext, CliResult, CommandContext, Plugin
 from hermes_sdk.commands import CliValue
 
 from . import allowlist, gitscan
@@ -27,6 +27,37 @@ def _redactor(ctx: CliContext):
         except Exception:  # noqa: BLE001
             return text
     return redact
+
+
+@commands_plugin.command(
+    "publish-guard",
+    description="Show Publish Guard protection status or allowed finding ids (read-only)",
+    args_hint="[status|list]",
+    argument_mode="options",
+)
+def cmd_publish_guard(ctx: CommandContext, raw_args: str) -> str:
+    profiles.bind_services(ctx.services)
+    sub = (raw_args or "").strip().lower() or "status"
+    if sub == "list":
+        allowed = allowlist.load()
+        if not allowed:
+            return "Publish Guard: no findings are allowed."
+        lines = [f"Publish Guard allowed findings ({len(allowed)}):"]
+        for fid, info in sorted(allowed.items()):
+            lines.append(f"  {fid}  {info.get('added', '')}  {info.get('note', '')}".rstrip())
+        return "\n".join(lines)
+    if sub == "status":
+        prof = profiles.cached_profile()
+        allowed = allowlist.load()
+        return (
+            f"Publish Guard v1.4.0 (active)\n"
+            f"  Watching:      {len(prof.secret_values)} .env/env secret(s), {len(prof.emails)} email(s), "
+            f"{len(prof.labels)} key label(s), {len(prof.hostnames)} hostname(s)\n"
+            f"  Ignored paths: {len(prof.ignore_paths)} glob(s) (real .env secrets always stay blocked)\n"
+            f"  Allowlisted:   {len(allowed)} finding(s)\n"
+            f"  Note: allowing/forgetting findings can only be done in your terminal via `hermes publish-guard allow <id>`."
+        )
+    return "Usage: /publish-guard [status|list]"
 
 
 @commands_plugin.cli_command(

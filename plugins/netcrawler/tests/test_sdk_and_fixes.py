@@ -340,7 +340,10 @@ def test_sdk_plugin_tools_cache_policy_commands_and_provider(fixture_server, tmp
 
         # 6. Slash command & CLI subcommands work cleanly.
         slash_out = host.run_command("netcrawler", "status")
-        assert "NetCrawler v2.1.0" in slash_out
+        assert "NetCrawler v2.2.0" in slash_out
+
+        slash_search = host.run_command("netcrawler", "search Catalog")
+        assert "Catalog" in slash_search
 
         cli_out = host.run_command("netcrawler status", ())
         assert "Corpus:" in cli_out
@@ -393,6 +396,9 @@ def test_v21_batch_fetch_change_detection_link_graph_and_resumable_crawl(fixture
         assert refetch["changed"] is True
         assert refetch["prev_content_hash"] == h1
         assert refetch["content_hash"] != h1
+        assert "diff_summary" in refetch
+        assert refetch["diff_summary"]["added_lines"] >= 1
+        assert "Version 2" in refetch["diff_summary"]["preview"]
 
         # 3. Link-graph query (outlinks from /dynamic and backlinks to /page)
         links_dyn = json.loads(host.call_tool("net_corpus", {
@@ -440,3 +446,46 @@ def test_v21_batch_fetch_change_detection_link_graph_and_resumable_crawl(fixture
         p1 = json.loads(host.call_tool("net_corpus", {"action": "get", "url": fixture_server + "/crawl-p1"}))
         p2 = json.loads(host.call_tool("net_corpus", {"action": "get", "url": fixture_server + "/crawl-p2"}))
         assert p1["ok"] is True and p2["ok"] is True
+
+
+def test_v22_llmstxt_and_rss_atom_feeds():
+    from netcrawler.core import llmstxt
+
+    md = (
+        "# Hermes Docs\n"
+        "> Fast guide to Hermes.\n\n"
+        "## Guides\n"
+        "- [SDK](https://docs.example/sdk.md): Plugin SDK guide\n"
+        "- [Full](/llms-full.txt): Everything in one file\n"
+    )
+    assert llmstxt.looks_like_llms_txt(md, "text/markdown") is True
+    assert llmstxt.looks_like_llms_txt("<!doctype html><html><body>404</body></html>", "text/html") is False
+    parsed = llmstxt.parse_llms_txt(md, "https://docs.example/llms.txt")
+    assert parsed.title == "Hermes Docs"
+    assert parsed.summary == "Fast guide to Hermes."
+    assert len(parsed.links) == 2
+    assert parsed.full_url == "https://docs.example/llms-full.txt"
+
+    rss = """<?xml version="1.0"?>
+    <rss version="2.0"><channel><title>News</title>
+      <item><title>Release 2.2</title><link>https://blog.example/r22</link>
+      <description>&lt;p&gt;Big release.&lt;/p&gt;</description><pubDate>Thu, 31 Dec 2026</pubDate></item>
+    </channel></rss>"""
+    r_items = api_mod.parse_feed(rss, "https://blog.example/feed")
+    assert len(r_items) == 1
+    assert r_items[0]["title"] == "Release 2.2"
+    assert r_items[0]["url"] == "https://blog.example/r22"
+    assert "Big release." in r_items[0]["excerpt"]
+
+    atom = """<?xml version="1.0"?>
+    <feed xmlns="http://www.w3.org/2005/Atom"><title>Atom</title>
+      <entry><title>Atom Post</title><link rel="alternate" href="/posts/1"/>
+      <summary>Short summary</summary><updated>2026-12-31T00:00:00Z</updated></entry>
+    </feed>"""
+    a_items = api_mod.parse_feed(atom, "https://blog.example/atom.xml")
+    assert len(a_items) == 1
+    assert a_items[0]["url"] == "https://blog.example/posts/1"
+    assert a_items[0]["title"] == "Atom Post"
+
+    html_page = '<html><head><link rel="alternate" type="application/atom+xml" href="/atom.xml"></head></html>'
+    assert api_mod.feed_urls_from_html(html_page, "https://blog.example/") == ["https://blog.example/atom.xml"]

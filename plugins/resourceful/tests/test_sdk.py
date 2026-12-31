@@ -86,6 +86,25 @@ class ResourcefulSdkTest(unittest.TestCase):
             self.assertNotIn("s1", resourceful._STATE.hinter.sessions)
             self.assertNotIn("s1", resourceful._STATE.tracker.convs)
 
+            # Slash command /resourceful status reports active config
+            out = host.run_command("resourceful", "status")
+            self.assertIn("Resourceful v1.3.0", out)
+
+            # Targeted local recovery tip on PowerShell && error
+            import json as _json
+            resourceful._STATE.tracker.observe(
+                "s2", "terminal", {"command": "a && b"},
+                _json.dumps({"exit_code": 1, "output": "The token '&&' is not a valid statement separator in this version."}),
+                web_tools=("net_search",),
+            )
+            nudge = resourceful._STATE.tracker.observe(
+                "s2", "terminal", {"command": "a && b"},
+                _json.dumps({"exit_code": 1, "output": "The token '&&' is not a valid statement separator in this version."}),
+                web_tools=("net_search",),
+            )
+            self.assertIsNotNone(nudge)
+            self.assertIn("PowerShell 5.1", nudge)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ import re
 import shlex
 import tempfile
 from dataclasses import dataclass, field
+from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 
 from . import shell_split
@@ -838,6 +839,16 @@ def _parse_deploy(words, segment, cwd) -> PublishAction | None:
         folder = (_positional(rest, {"-d", "--domain", "-p", "--project"}) or [""])[0]
     elif head == "gh-pages":
         folder = (_option_values(rest, "-d", "--dist") or [""])[0]
+    elif head in ("docker", "podman") and rest[:1] == ["push"] and "--help" not in rest:
+        return PublishAction("package", segment, cwd, public=True, package_tool="folder", files=["."], secrets_only=True)
+    elif head in ("rsync", "scp") and "--dry-run" not in rest and "-n" not in rest:
+        opts = {"-e", "--rsh", "--exclude", "--include", "--filter", "--chmod", "--chown", "--port",
+                "-i", "-P", "-F", "-o", "-c", "-l", "-S", "-J"}
+        pos = _positional(rest, opts)
+        if len(pos) >= 2 and re.match(r"^(?:[\w.-]+@)?[A-Za-z0-9][A-Za-z0-9.-]+:", pos[-1]):
+            local_srcs = [p for p in pos[:-1] if not re.match(r"^(?:[\w.-]+@)?[A-Za-z0-9][A-Za-z0-9.-]+:", p)]
+            if local_srcs:
+                return PublishAction("package", segment, cwd, package_tool="folder", files=local_srcs[:1], secrets_only=True)
     if folder is None:
         return None
     return PublishAction("package", segment, cwd, package_tool="folder", files=[folder or "."], secrets_only=True)
@@ -890,6 +901,25 @@ _CONFIG_ASSIGN = re.compile(
     r"(?i)([\w.\-\[\]\"']*?(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|passwd|pwd|client[_-]?secret|"
     r"access[_-]?key|private[_-]?key|auth[_-]?key|bearer|credential)[\w.\-\]\"']*)\s*[:=]\s*"
     r"([^\s\"'`#,;{}()\[\]]{12,})")
+_VENDOR_TOKENS = re.compile(
+    r"(?<![A-Za-z0-9_-])("
+    r"github_pat_[A-Za-z0-9_]{22,}|"
+    r"gh[pousr]_[A-Za-z0-9]{24,}|"
+    r"sk-ant-[A-Za-z0-9_-]{20,}|"
+    r"sk-or-v1-[A-Za-z0-9]{32,}|"
+    r"sk-proj-[A-Za-z0-9_-]{24,}|"
+    r"AIzaSy[A-Za-z0-9_-]{30,}|"
+    r"AKIA[0-9A-Z]{16}|"
+    r"xox[baprs]-[A-Za-z0-9-]{20,}|"
+    r"glpat-[A-Za-z0-9_-]{20,}|"
+    r"(?:sk|rk)_live_[A-Za-z0-9]{20,}|"
+    r"whsec_[A-Za-z0-9]{24,}|"
+    r"npm_[A-Za-z0-9]{30,}|"
+    r"pypi-AgEI[A-Za-z0-9_-]{30,}|"
+    r"hf_[A-Za-z0-9]{24,}|"
+    r"sbp_[a-f0-9]{36,}"
+    r")(?![A-Za-z0-9_-])"
+)
 _ENV_VALUE = re.compile(r"(?:[:=]\s*)([\"']?)([^\"'\s#]+)\1")
 
 
@@ -914,7 +944,14 @@ class Profile:
     home_names: set[str] = field(default_factory=set)
     hostnames: set[str] = field(default_factory=set)
     labels: set[str] = field(default_factory=set)
+    ignore_paths: tuple[str, ...] = ()
     salt: bytes = b"publish-guard"
+
+    def path_ignored(self, path: str) -> bool:
+        if not path or not self.ignore_paths:
+            return False
+        norm = path.replace("\\", "/").lstrip("./")
+        return any(fnmatch(norm, pat) or fnmatch(PurePosixPath(norm).name, pat) for pat in self.ignore_paths)
 
     def __post_init__(self):
         values = sorted((v for v in self.secret_values if len(v) >= 8), key=len, reverse=True)
@@ -952,6 +989,7 @@ def scrub(text: str, profile: Profile, redact=None) -> str:
         except Exception:  # noqa: BLE001
             out = re.sub(r"[A-Za-z0-9_\-]{20,}", "…", out)
     out = _PRIVATE_KEY.sub("-----BEGIN … PRIVATE KEY-----", out)
+    out = _VENDOR_TOKENS.sub(lambda m: f"{m.group(1)[:6]}…«redacted»", out)
     out = _ASSIGN.sub(lambda m: f"{m.group(1)}=«…»", out)
     out = _CONFIG_ASSIGN.sub(lambda m: f"{m.group(1)}=«…»" if _looks_random(m.group(2)) else m.group(0), out)
     if profile._email_re is not None:
@@ -977,10 +1015,15 @@ def _windows(line: str, size: int = 4000, overlap: int = 512):
 def scan_text(text: str, where_prefix: str, profile: Profile, redact=None, path: str = "") -> list[Finding]:
     findings: list[Finding] = []
     config_like = bool(CONFIG_EXT.search(path or ""))
+    ignored = profile.path_ignored(path)
     for index, line in enumerate((text or "").splitlines()):
         if line.strip():
             where = f"{where_prefix}:{index + 1}" if where_prefix else f"line {index + 1}"
-            findings.extend(scan_line(line, where, profile, redact, config_like))
+            hits = scan_line(line, where, profile, redact, config_like)
+            if ignored:
+                # Real .env secrets are ALWAYS blocked even in ignored fixture/doc paths.
+                hits = [f for f in hits if f.kind == "env-secret"]
+            findings.extend(hits)
     return findings
 
 
@@ -1008,6 +1051,16 @@ def scan_line(line: str, where: str, profile: Profile, redact=None, config_like:
         if _PRIVATE_KEY.search(window):
             found.append(Finding(BLOCK, "secret", where, "a private key", show(), profile.key(window.strip())))
             secret_found = True
+            break
+        # 1b. Recognised vendor token prefixes (GitHub, Anthropic, OpenRouter, AWS, Slack, Stripe, HF, npm, PyPI...).
+        for match in _VENDOR_TOKENS.finditer(window):
+            matched = match.group(1)
+            if not _PLACEHOLDER.search(matched):
+                found.append(Finding(BLOCK, "secret", where, "a provider API key or access token",
+                                     show(), profile.key(matched)))
+                secret_found = True
+                break
+        if secret_found:
             break
         # 2. Credential-named variables assigned a random-looking literal (source files included).
         for match in _ASSIGN.finditer(window):

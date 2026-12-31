@@ -46,6 +46,18 @@ for id in $chosen; do
     cp -R "$here/plugins/$folder" "$home/plugins/$folder"
     find "$home/plugins/$folder" -name __pycache__ -type d -prune -exec rm -rf {} +
     echo "  installed: plugins/$folder"
+
+    if [ -d "$home/profiles" ]; then
+      for prof in "$home/profiles"/*; do
+        [ -d "$prof/plugins/$folder" ] || continue
+        pname="$(basename "$prof")"
+        move_aside "profiles/$pname/plugins/$folder"
+        mkdir -p "$(dirname "$prof/plugins/$folder")"
+        cp -R "$here/plugins/$folder" "$prof/plugins/$folder"
+        find "$prof/plugins/$folder" -name __pycache__ -type d -prune -exec rm -rf {} +
+        echo "  updated:   profiles/$pname/plugins/$folder"
+      done
+    fi
   done
 done
 [ -d "$backup" ] && echo "Earlier copies are in $backup"

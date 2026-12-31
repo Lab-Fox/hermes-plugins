@@ -63,6 +63,7 @@ class KeysCase(StoreCase):
         self.assertEqual(self.env["OPENROUTER_API_KEY"], "or-free")
 
     def test_remove_keeps_hermes_own_env_var_and_moves_active(self):
+        self._patch("ENV_MIRROR", {})
         self.env["NVIDIA_API_KEY"] = "nv-existing"
         store.add_key("nvidia", "extra", "nv-extra")
         store.remove_key("nvidia", "main")

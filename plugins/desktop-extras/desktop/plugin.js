@@ -525,25 +525,26 @@ function MeterPanel({ close }) {
   const usage = useValue(host.state.focusedUsage) || {}
   const runtimeId = useValue(host.state.focusedSessionId)
   const storedId = useValue(host.state.focusedStoredSessionId)
+  const profile = useValue(host.state.profile) || ''
   const busy = useValue(host.state.busy)
   const [confirming, setConfirming] = useState(false)
 
   // Hermes's own breakdown, fetched the way its meter does (not mid-turn: the gateway has no figure then).
   const breakdown = useQuery({
-    queryKey: ['desktop-extras', 'breakdown', runtimeId],
+    queryKey: ['desktop-extras', 'breakdown', profile, runtimeId],
     queryFn: () => host.request('session.context_breakdown', { session_id: runtimeId }),
     enabled: !!runtimeId && !busy,
     staleTime: 15000
   })
   // The extras come from this plugin's backend: the whole chat, including the parts before a compression.
   const summary = useQuery({
-    queryKey: [TAB_ID, 'session', storedId],
+    queryKey: [TAB_ID, 'session', profile, storedId],
     queryFn: () => rest(`/session?id=${encodeURIComponent(storedId)}`),
     enabled: !!storedId,
     staleTime: 15000
   })
 
-  const prompt = usePrompt(storedId)
+  const prompt = usePrompt(storedId, profile)
 
   const b = breakdown.data || {}
   const max = usage.context_max || b.context_max || 0
@@ -644,8 +645,8 @@ function MeterPanel({ close }) {
 // The choice is saved by the backend (/prompt) and applied to every request by prompt_control.py.
 
 const PROMPT = [TAB_ID, 'prompt']
-const usePrompt = sid => useQuery({
-  queryKey: [...PROMPT, sid || ''],
+const usePrompt = (sid, profile = '') => useQuery({
+  queryKey: [...PROMPT, profile, sid || ''],
   queryFn: () => {
     const qs = new URLSearchParams({ session: sid || '' })
     return rest('/prompt?' + qs.toString())
@@ -704,16 +705,29 @@ function PartRow({ part, sent, tokens, known, disabled, onChange }) {
   })
 }
 
-function PromptControl({ sid }) {
+const PROMPT_PRESETS = [
+  { id: 'full', label: 'Full Agent', hint: 'Everything sent: tools, skills, memory, workspace.', body: () => ({ send: 'all', off: [] }) },
+  {
+    id: 'coding', label: 'Lean Coding', hint: 'Keeps persona, coding/project/workspace, tools, skills and plugins; strips memory/help/platform/notes.',
+    body: every => ({ send: 'custom', off: ['help', 'platform', 'memory', 'user', 'memory_plugin', 'session', 'notes'].filter(id => every.includes(id)) })
+  },
+  {
+    id: 'chat', label: 'Chat + Memory', hint: 'Fast conversational mode that still remembers you (no tools, skills, or coding boilerplate).',
+    body: every => ({ send: 'custom', off: every.filter(id => !['identity', 'memory', 'user', 'memory_plugin', 'other'].includes(id)) })
+  },
+  { id: 'plain', label: 'Plain Chatbot', hint: 'Nothing sent: only your messages and the AI\'s replies.', body: () => ({ send: 'none', off: [] }) }
+]
+
+function PromptControl({ sid, profile = '' }) {
   const client = useQueryClient()
-  const query = usePrompt(sid)
+  const query = usePrompt(sid, profile)
   const runtimeId = useValue(host.state.focusedSessionId)
   const [scope, setScope] = useState(null) // null: this chat when it has a choice of its own, else all chats
   const [advanced, setAdvanced] = useState(null) // null: open when a custom choice is in use
   const [saving, setSaving] = useState(false)
   // Hermes's own count of the tool definitions; the stored prompt does not contain them.
   const breakdown = useQuery({
-    queryKey: ['desktop-extras', 'breakdown', runtimeId],
+    queryKey: ['desktop-extras', 'breakdown', profile, runtimeId],
     queryFn: () => host.request('session.context_breakdown', { session_id: runtimeId }),
     enabled: !!runtimeId, staleTime: 15000
   })
@@ -734,7 +748,7 @@ function PromptControl({ sid }) {
   const save = async body => {
     setSaving(true)
     try {
-      client.setQueryData([...PROMPT, sid || ''], await rest('/prompt', { method: 'POST', body: { session: sid || '', scope: forChat ? 'chat' : 'all', ...body } }))
+      client.setQueryData([...PROMPT, profile, sid || ''], await rest('/prompt', { method: 'POST', body: { session: sid || '', scope: forChat ? 'chat' : 'all', ...body } }))
       client.invalidateQueries({ queryKey: PROMPT })
     } catch (error) {
       host.notifyError(error, 'The choice was not saved')
@@ -783,6 +797,17 @@ function PromptControl({ sid }) {
             ]
           }),
           total > 0 && jsx('span', { className: `shrink-0 tabular-nums ${small}`, children: `~${compact(sentTokens)} of ~${compact(total)} tokens` })
+        ]
+      }),
+      jsxs('div', {
+        className: 'flex flex-wrap items-center gap-1.5',
+        children: [
+          jsx('span', { className: small, children: 'Presets:' }),
+          ...PROMPT_PRESETS.map(p => jsx(Button, {
+            size: 'xs', variant: 'outline', disabled: saving, title: p.hint,
+            onClick: () => save(p.body(every)),
+            children: p.label
+          }, p.id))
         ]
       }),
       jsxs('div', {
@@ -909,6 +934,7 @@ function MessageRow({ sessionId, message }) {
 
 function ContextView() {
   const sid = useValue(host.state.focusedStoredSessionId)
+  const profile = useValue(host.state.profile) || ''
   return jsx(ScrollArea, {
     className: 'h-full',
     children: jsxs('div', {
@@ -916,7 +942,7 @@ function ContextView() {
       className: 'mx-auto p-6', style: { maxWidth: '64rem' },
       children: [
         jsx('div', { className: 'mb-3 text-sm font-medium', children: 'What is sent to the AI' }),
-        jsx(PromptControl, { sid }, sid || 'new'),
+        jsx(PromptControl, { sid, profile }, `${profile}:${sid || 'new'}`),
         jsx('div', { className: 'mt-8 mb-3 text-sm font-medium', children: 'This chat' }),
         jsx(ChatDetails, {})
       ]
@@ -926,10 +952,13 @@ function ContextView() {
 
 function ChatDetails() {
   const sid = useValue(host.state.focusedStoredSessionId)
+  const profile = useValue(host.state.profile) || ''
   const usage = useValue(host.state.focusedUsage)
   const busy = useValue(host.state.busy)
+  const [roleFilter, setRoleFilter] = useState('all')
+  const [msgQuery, setMsgQuery] = useState('')
   const query = useQuery({
-    queryKey: [TAB_ID, 'session', sid],
+    queryKey: [TAB_ID, 'session', profile, sid],
     queryFn: () => rest(`/session?id=${encodeURIComponent(sid)}`),
     enabled: !!sid,
     refetchInterval: 20000
@@ -974,8 +1003,33 @@ function ChatDetails() {
     ['Last Activity', when(d.session.last_activity_at)]
   ]
 
+  const needle = msgQuery.trim().toLowerCase()
+  const filteredMessages = d.messages.filter(m => {
+    if (roleFilter !== 'all' && m.role !== roleFilter) return false
+    if (!needle) return true
+    return String(m.tool_name || '').toLowerCase().includes(needle) ||
+      String(m.role || '').toLowerCase().includes(needle) ||
+      String(m.id || '').includes(needle)
+  })
+  const exportMd = [
+    `# Session Summary: ${d.session.title || 'Untitled'}`,
+    `- **Session ID:** \`${d.session.id}\``,
+    `- **Provider / Model:** ${d.session.provider || '—'} / \`${d.session.model || '—'}\``,
+    `- **Total Tokens:** ${num(t.total)} (in ${num(t.input)}, out ${num(t.output)}, cache read ${num(t.cache_read)}, cache write ${num(t.cache_write)})`,
+    `- **Total Cost:** ${money(d.cost.usd)} (${d.cost.billed ? 'billed' : 'estimated'})`,
+    `- **API Calls / Messages:** ${num(d.api_calls)} calls · ${num(d.counts.total)} messages (${num(d.counts.user)} user, ${num(d.counts.assistant)} assistant, ${num(d.counts.tool)} tool)`,
+    d.models.length ? '\n## By Model\n' + d.models.map(m => `- \`${m.model}\` (${m.provider || '—'}): ${num(m.calls)} calls, ${compact(m.tokens.input + m.tokens.output + m.tokens.cache_read + m.tokens.cache_write)} tok, ${money(m.cost_usd)}`).join('\n') : ''
+  ].filter(Boolean).join('\n')
+
   return jsxs('div', {
       children: [
+        jsxs('div', {
+          className: 'mb-4 flex items-center justify-end gap-2',
+          children: [
+            jsx('span', { className: 'text-xs text-(--ui-text-tertiary)', children: 'Copy Markdown summary' }),
+            jsx(CopyButton, { text: exportMd })
+          ]
+        }),
         jsx('div', {
           className: 'grid grid-cols-2 gap-x-8 gap-y-5',
           children: fields.map(([label, value, hint]) => jsx(Field, { label, value, hint }, label))
@@ -1010,12 +1064,34 @@ function ChatDetails() {
         jsx(Section, { title: 'System prompt as Hermes built it (the ticks above decide what is sent)', children: jsx(SystemPrompt, { text: d.system_prompt }) }),
         jsx(Section, {
           title: 'Raw messages',
-          right: jsx('span', { className: 'text-xs text-(--ui-text-tertiary)', children: `${num(d.messages.length)} stored` }),
-          children: jsx('div', {
-            className: boxClass,
-            children: d.messages.length
-              ? d.messages.map(m => jsx(MessageRow, { sessionId: sid, message: m }, `${m.session_id}:${m.id}`))
-              : jsx('div', { className: 'p-3 text-sm text-(--ui-text-tertiary)', children: 'No messages stored yet.' })
+          right: jsx('span', { className: 'text-xs text-(--ui-text-tertiary)', children: `${num(filteredMessages.length)} of ${num(d.messages.length)} shown` }),
+          children: jsxs('div', {
+            className: 'flex flex-col gap-2',
+            children: [
+              jsxs('div', {
+                className: 'flex flex-wrap items-center gap-1.5',
+                children: [
+                  ...[['all', 'All'], ['user', 'You'], ['assistant', 'AI'], ['tool', 'Tool']].map(([key, label]) => jsx(Button, {
+                    size: 'xs', variant: roleFilter === key ? 'default' : 'outline',
+                    onClick: () => setRoleFilter(key),
+                    children: label
+                  }, key)),
+                  jsx('input', {
+                    type: 'search',
+                    value: msgQuery,
+                    placeholder: 'Filter by tool name or #id…',
+                    onChange: e => setMsgQuery(e.target.value),
+                    className: 'ml-auto h-7 w-52 rounded border border-(--ui-stroke-secondary) bg-transparent px-2 text-xs'
+                  })
+                ]
+              }),
+              jsx('div', {
+                className: boxClass,
+                children: filteredMessages.length
+                  ? filteredMessages.map(m => jsx(MessageRow, { sessionId: sid, message: m }, `${m.session_id}:${m.id}`))
+                  : jsx('div', { className: 'p-3 text-sm text-(--ui-text-tertiary)', children: d.messages.length ? 'No messages match this filter.' : 'No messages stored yet.' })
+              })
+            ]
           })
         })
       ]

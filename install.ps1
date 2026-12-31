@@ -66,6 +66,21 @@ foreach ($id in $chosen) {
         Copy-Item -Path $source -Destination $target -Recurse
         Get-ChildItem $target -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
         Write-Host "  installed: plugins\$folder"
+
+        # Keep existing copies in extra Hermes profiles (profiles\<name>\plugins\) in sync too.
+        $profilesDir = Join-Path $HermesHome 'profiles'
+        if (Test-Path $profilesDir) {
+            foreach ($prof in (Get-ChildItem $profilesDir -Directory -ErrorAction SilentlyContinue)) {
+                $profTarget = Join-Path $prof.FullName "plugins\$folder"
+                if (Test-Path $profTarget) {
+                    Move-ToBackup "profiles\$($prof.Name)\plugins\$folder"
+                    New-Item -ItemType Directory -Force (Split-Path $profTarget) | Out-Null
+                    Copy-Item -Path $source -Destination $profTarget -Recurse
+                    Get-ChildItem $profTarget -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
+                    Write-Host "  updated:   profiles\$($prof.Name)\plugins\$folder"
+                }
+            }
+        }
     }
 }
 if (Test-Path $backup) { Write-Host "Earlier copies are in $backup" }

@@ -54,6 +54,8 @@ PREFIX = "/api/plugins/desktop-extras"
 class SummaryTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._prev_home = os.environ.get("HERMES_HOME")
+        os.environ["HERMES_HOME"] = str(_HOME)
         cls.store = open_persistence(profile_scope(home=_HOME), eager=True)
         cls.store.sessions.create(NewSession(session_id="s1", source="desktop", model="deepseek-flash",
                                              system_prompt="You are a test."))
@@ -72,6 +74,10 @@ class SummaryTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.store.close()
         close_all_stores()
+        if cls._prev_home is None:
+            os.environ.pop("HERMES_HOME", None)
+        else:
+            os.environ["HERMES_HOME"] = cls._prev_home
 
     def test_totals_add_cached_tokens_to_input_and_output(self):
         summary = api.build_summary(self.store, "s1")

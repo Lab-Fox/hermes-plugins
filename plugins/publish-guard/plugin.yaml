@@ -1,7 +1,7 @@
 name: publish-guard
 label: Publish Guard
 kind: standalone
-version: 1.3.0
+version: 1.4.0
 requires_hermes: ">=1.1.0"
 author: Fox
 description: >
@@ -37,3 +37,10 @@ config_schema:
     label: Key labels to stop watching
     description: >-
       Accounts key labels that are ordinary words and cause false alarms. A JSON list.
+  ignore_paths:
+    type: list
+    default: []
+    label: Paths exempt from heuristic checks
+    description: >-
+      Glob patterns (e.g. ["tests/fixtures/*", "docs/examples/*"]) exempted from generic secret/path
+      heuristics. Real keys from your .env are ALWAYS blocked everywhere.

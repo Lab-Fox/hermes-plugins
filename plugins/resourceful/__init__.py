@@ -19,6 +19,7 @@ import time
 from dataclasses import dataclass, field
 
 from hermes_sdk import (
+    CommandContext,
     HookContext,
     Plugin,
     Services,
@@ -224,3 +225,24 @@ def on_session_close(ctx: HookContext, event: SessionClosing) -> None:
         with _STATE._lock:
             _STATE.hinter.forget(sid)
             _STATE.tracker.forget(sid)
+
+
+@plugin.command(
+    "resourceful",
+    description="Show Resourceful hint settings and indexed skill/tool counts",
+    args_hint="[status]",
+    argument_mode="options",
+)
+def cmd_resourceful(ctx: CommandContext, raw_args: str) -> str:
+    opts = _options(ctx.services)
+    cat = _STATE.catalog(ctx.services)
+    with _STATE._lock:
+        active_sessions = len(_STATE.hinter.sessions)
+    never = ", ".join(sorted(opts.never)) if opts.never else "(none)"
+    return (
+        f"Resourceful v1.3.0 (active)\n"
+        f"  Per-turn hints: {'on' if opts.suggest else 'off'} | Search nudges: {'on' if opts.search else 'off'} | Stuck nudges: {'on' if opts.stuck else 'off'}\n"
+        f"  Indexed items:  {len(cat.index.items) if cat.index else 0} skill(s)/tool(s) | Web tools: {', '.join(cat.features.web_tools) or '(none)'}\n"
+        f"  Ignored names:  {never}\n"
+        f"  Tracked chats:  {active_sessions}"
+    )

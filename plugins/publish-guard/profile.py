@@ -132,7 +132,7 @@ def settings() -> dict:
     if svc is None:
         return {}
     out: dict = {}
-    for key in ("emails", "extra_terms", "ignore_terms"):
+    for key in ("emails", "extra_terms", "ignore_terms", "ignore_paths"):
         try:
             val = svc.settings.get(key, None)
             if val is not None:
@@ -161,10 +161,11 @@ def build_profile(repo_dir: str | None = None) -> core.Profile:
     labels = {label for label in _key_labels(home) if len(label) >= 5 and label.lower() not in common}
     labels -= {str(t).strip() for t in (config.get("ignore_terms") or [])}
     labels |= {str(t).strip() for t in (config.get("extra_terms") or []) if len(str(t).strip()) >= 4}
+    ignore_paths = tuple(str(p).strip().replace("\\", "/") for p in (config.get("ignore_paths") or []) if str(p).strip())
     from .allowlist import salt  # late: allowlist imports this module
 
     return core.Profile(secret_values=secrets, emails=emails, home_names={n for n in home_names if n},
-                        hostnames=hostnames, labels=labels, salt=salt())
+                        hostnames=hostnames, labels=labels, ignore_paths=ignore_paths, salt=salt())
 
 
 def cached_profile(repo_dir: str | None = None) -> core.Profile:
@@ -184,5 +185,6 @@ def cached_profile(repo_dir: str | None = None) -> core.Profile:
     repo_email = gitscan.git_config(repo_dir, "user.email") if repo_dir else ""
     if repo_email and repo_email not in base.emails and not core.NOREPLY.search(repo_email):
         return core.Profile(secret_values=base.secret_values, emails=base.emails | {repo_email},
-                            home_names=base.home_names, hostnames=base.hostnames, labels=base.labels, salt=base.salt)
+                            home_names=base.home_names, hostnames=base.hostnames, labels=base.labels,
+                            ignore_paths=base.ignore_paths, salt=base.salt)
     return base

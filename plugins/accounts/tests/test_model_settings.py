@@ -65,6 +65,7 @@ class RequestCase(ModelsCase):
         self.assertIsNone(models.request_middleware(request={"model": "m"}, provider="openai", model="gpt", api_mode="chat_completions"))
 
     def test_sampling_lands_where_each_api_takes_it(self):
+        self.patch(models, "_rejects_temperature", lambda provider, model: False)
         models.save_settings("", "", "default", {"sampling": {"temperature": 0.7, "top_k": 40, "min_p": 0.05, "seed": 7}})
         out = models.apply_to_request({"model": "m", "extra_body": {"provider": {"order": ["x"]}}},
                                       provider="nanogpt", model="minimax/minimax-m4", api_mode="chat_completions")

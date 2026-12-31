@@ -110,6 +110,36 @@ class PublishGuardSdkTest(unittest.TestCase):
                 self.assertEqual(res.status, 1)
                 self.assertIn("would block", res.text)
 
+    def test_v14_vendor_tokens_deploy_ignore_paths_and_slash_status(self):
+        from publish_guard import guard_core as core
+
+        # Vendor token detection without needing the token in .env
+        fake_gh = _join("ghp_", "9a8b7c6d5e4f3a2b1c0d9e8f7a6b")
+        fake_aws = _join("AKIA", "9X8Y7Z6W5V4U3T2S")
+        fixture_val = _join("sk-real-", "99887766554433221100aabb")
+        fixture_map = {fixture_val: _join("REAL_", "ENV_KEY")}
+        prof = core.Profile(fixture_map, ignore_paths=("tests/fixtures/*",))
+        self.assertTrue(core.scan_text(f"t = '{fake_gh}'\n", "app.py", prof, path="app.py"))
+        self.assertTrue(core.scan_text(f"k = '{fake_aws}'\n", "app.py", prof, path="app.py"))
+        # Ignored fixture path suppresses heuristic vendor token, but NEVER suppresses a real .env secret
+        self.assertEqual(core.scan_text(f"t = '{fake_gh}'\n", "fix.py", prof, path="tests/fixtures/fix.py"), [])
+        hits = core.scan_text(f"t = '{fixture_val}'\n", "fix.py", prof, path="tests/fixtures/fix.py")
+        self.assertEqual([h.kind for h in hits], ["env-secret"])
+
+        # docker push, rsync, and scp remote uploads are parsed as publish actions
+        self.assertEqual([a.kind for a in core.parse_publish_actions("docker push myorg/app:latest")], ["package"])
+        self.assertEqual([a.kind for a in core.parse_publish_actions("rsync -avz ./dist user@server.example:/var/www")], ["package"])
+        self.assertEqual([a.kind for a in core.parse_publish_actions("scp ./bundle.tar.gz deploy@server.example:/srv/")], ["package"])
+        # Local rsync/scp stays untouched
+        self.assertEqual(core.parse_publish_actions("rsync -avz ./a ./b"), [])
+
+        # Read-only /publish-guard status slash command
+        with tempfile.TemporaryDirectory() as tmp:
+            services = FakeServices(profile_home=Path(tmp))
+            with TestHost(guard.plugin, services=services) as host:
+                out = host.run_command("publish-guard", "status")
+                self.assertIn("Publish Guard v1.4.0", out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -56,10 +56,11 @@ function autoText(provider) {
 
 function KeyMenu() {
   const sid = useValue(host.state.focusedStoredSessionId)
+  const profile = useValue(host.state.profile) || ''
   const busy = useValue(host.state.busy)
   const client = useQueryClient()
   const [other, setOther] = useState('')
-  const queryKey = [ID, 'state', sid || '']
+  const queryKey = [ID, 'state', profile, sid || '']
   const query = useQuery({
     queryKey,
     queryFn: () => rest(`/state?session=${encodeURIComponent(sid || '')}`),
@@ -113,6 +114,10 @@ function KeyMenu() {
                   jsx(DropdownMenuItem, {
                     onSelect: () => post('/auto', { provider: shown.name, on: !shown.auto }),
                     children: autoText(shown)
+                  }),
+                  shown.name === 'nanogpt' && shown.using && jsx(DropdownMenuItem, {
+                    onSelect: () => post('/nanogpt/check', { provider: 'nanogpt', label: shown.using }),
+                    children: `Check NanoGPT quota (${shown.using})`
                   })
                 ]
               })
@@ -134,7 +139,16 @@ function KeyMenu() {
                   })
                 ]
               }, p.name)
-            )
+            ),
+          typeof host.navigate === 'function' && jsx(DropdownMenuSeparator, {}),
+          typeof host.navigate === 'function' && jsx(DropdownMenuItem, {
+            onSelect: () => host.navigate('/settings?tab=plugins&plugin=accounts&ppage=models'),
+            children: 'Model settings…'
+          }),
+          typeof host.navigate === 'function' && jsx(DropdownMenuItem, {
+            onSelect: () => host.navigate('/settings?tab=plugins&plugin=accounts'),
+            children: 'Manage API keys…'
+          })
         ]
       })
     ]
@@ -153,14 +167,14 @@ const NANOGPT_KINDS = [
 ]
 
 /** POSTs to the backend, refreshes the page and the status-bar menu, and says what happened. */
-function useAction() {
+function useAction(profile = '') {
   const client = useQueryClient()
   const [pending, setPending] = useState('')
   const run = async (tag, path, body, { quiet = false } = {}) => {
     setPending(tag)
     try {
       const next = await rest(path, { method: 'POST', body })
-      if (next.providers) client.setQueryData(SETTINGS_KEY, old => ({ ...old, ...next }))
+      if (next.providers) client.setQueryData([...SETTINGS_KEY, profile], old => ({ ...old, ...next }))
       client.invalidateQueries({ queryKey: [ID, 'state'] })
       // The chat's model picker: a provider whose first key was just added (or last removed) appears or goes.
       client.invalidateQueries({ queryKey: MODEL_OPTIONS })
@@ -424,8 +438,9 @@ function HowTo() {
 }
 
 function SettingsPage() {
-  const query = useQuery({ queryKey: SETTINGS_KEY, queryFn: () => rest('/settings') })
-  const action = useAction()
+  const profile = useValue(host.state.profile) || ''
+  const query = useQuery({ queryKey: [...SETTINGS_KEY, profile], queryFn: () => rest('/settings') })
+  const action = useAction(profile)
   const [filter, setFilter] = useState('')
   const data = query.data
 
@@ -585,6 +600,13 @@ function ProviderPicker({ data, routing, setRouting, disabled }) {
   })
 }
 
+const SAMPLING_PRESETS = [
+  ['Balanced', { temperature: '0.6', top_p: '0.9' }, 'Balanced accuracy and variety'],
+  ['Creative', { temperature: '0.9', top_p: '0.95' }, 'More varied phrasing and ideas'],
+  ['Deterministic', { temperature: '0', seed: '42' }, 'Most repeatable output where supported'],
+  ['All Default', {}, 'Clear all sampling overrides']
+]
+
 function Advanced({ fields, sampling, setSampling, disabled, scope }) {
   const [open, setOpen] = useState(Object.keys(sampling).length > 0)
   const count = Object.values(sampling).filter(v => v !== '' && v != null).length
@@ -603,6 +625,17 @@ function Advanced({ fields, sampling, setSampling, disabled, scope }) {
         className: 'flex flex-col gap-2 pt-2 pl-5',
         children: [
           jsx('span', { className: small, children: 'Default sends nothing: the model\'s own default applies, which is right most of the time. ' + (scope === 'default' ? 'Values set here are skipped for models known to refuse a temperature.' : 'Values set for this model win over All models.') }),
+          jsxs('div', {
+            className: 'flex flex-wrap items-center gap-1.5',
+            children: [
+              jsx('span', { className: small, children: 'Presets:' }),
+              ...SAMPLING_PRESETS.map(([label, values, hint]) => jsx(Button, {
+                size: 'xs', variant: 'outline', disabled, title: hint,
+                onClick: () => setSampling({ ...values }),
+                children: label
+              }, label))
+            ]
+          }),
           ...fields.map(f => {
             const [label, hint] = FIELD_TEXT[f.name] || [f.name, '']
             const value = sampling[f.name] ?? ''
@@ -671,16 +704,25 @@ function Customised({ rows, shown, onOpen, onReset, disabled }) {
 
 function ModelSettingsPage() {
   const sid = useValue(host.state.focusedStoredSessionId)
+  const profile = useValue(host.state.profile) || ''
+  const liveModel = useValue(host.state.model) || ''
   const client = useQueryClient()
   const [pick, setPick] = useState({ provider: '', model: '' })
   const [scope, setScope] = useState('model')
+  useEffect(() => { setPick({ provider: '', model: '' }) }, [profile])
+  const queryKey = [...MODEL_SETTINGS, profile, pick.provider, pick.model, sid || '', liveModel]
   const query = useQuery({
-    queryKey: [...MODEL_SETTINGS, pick.provider, pick.model, sid || ''],
-    queryFn: () => rest(`/model-settings?provider=${encodeURIComponent(pick.provider)}&model=${encodeURIComponent(pick.model)}&session=${encodeURIComponent(sid || '')}`)
+    queryKey,
+    queryFn: () => {
+      const qs = new URLSearchParams({
+        provider: pick.provider, model: pick.model, session: sid || '', live_model: liveModel
+      })
+      return rest('/model-settings?' + qs.toString())
+    }
   })
   const data = query.data
   const models = useQuery({
-    queryKey: [...MODEL_SETTINGS, 'models', data?.provider || ''],
+    queryKey: [...MODEL_SETTINGS, 'models', profile, data?.provider || ''],
     enabled: !!data?.provider,
     queryFn: () => rest(`/model-settings/models?provider=${encodeURIComponent(data.provider)}`)
   })
@@ -711,9 +753,9 @@ function ModelSettingsPage() {
     try {
       const next = await rest('/model-settings', { method: 'POST', body: {
         provider: row.provider, model: row.model, scope: 'model', values: {}, set_context: true, context_window: null,
-        session: sid || '', view_provider: data.provider, view_model: data.model
+        session: sid || '', live_model: liveModel, view_provider: data.provider, view_model: data.model
       } })
-      client.setQueryData([...MODEL_SETTINGS, pick.provider, pick.model, sid || ''], next)
+      client.setQueryData(queryKey, next)
       host.notify({ kind: 'info', message: `${row.model} is back to Auto and Default.` })
     } catch (error) {
       host.notifyError(error, 'The settings were not reset')
@@ -729,10 +771,10 @@ function ModelSettingsPage() {
         sampling: Object.fromEntries(Object.entries(form.sampling).filter(([, v]) => v !== '' && v != null).map(([k, v]) => [k, Number(v)])),
         nanogpt_provider: scope === 'model' && nano ? form.routing : null
       }
-      const body = { provider: data.provider, model: data.model, scope, values, session: sid || '' }
+      const body = { provider: data.provider, model: data.model, scope, values, session: sid || '', live_model: liveModel }
       if (scope === 'model') Object.assign(body, { set_context: true, context_window: form.ctxMode === 'custom' && form.ctx ? Number(form.ctx) : null })
       const next = await rest('/model-settings', { method: 'POST', body })
-      client.setQueryData([...MODEL_SETTINGS, pick.provider, pick.model, sid || ''], next)
+      client.setQueryData(queryKey, next)
       client.invalidateQueries({ queryKey: MODEL_OPTIONS })
       host.notify({ kind: 'info', message: next.message })
     } catch (error) {

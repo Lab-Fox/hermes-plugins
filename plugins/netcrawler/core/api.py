@@ -17,6 +17,7 @@ import html as html_mod
 import json
 import re
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
@@ -220,9 +221,109 @@ def total_from(payload: Any, headers: dict[str, str]) -> int:
 @dataclass
 class Endpoint:
     url: str
-    kind: str                  # "wp" | "json"
+    kind: str                  # "wp" | "json" | "feed"
     collection: str = ""
     note: str = ""
+
+
+def feed_urls_from_html(text: str, base: str) -> list[str]:
+    """Discover RSS / Atom <link rel='alternate'> URLs from an HTML page."""
+    if not text:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in re.finditer(r"<link\b[^>]+>", text[:200_000], re.I):
+        tag = match.group(0)
+        if not re.search(r'type=["\']application/(?:rss|atom)\+xml["\']', tag, re.I):
+            continue
+        href = re.search(r'href=["\']([^"\']+)["\']', tag, re.I)
+        if not href:
+            continue
+        full = urljoin(base, href.group(1).strip())
+        if full not in seen:
+            seen.add(full)
+            found.append(full)
+    return found
+
+
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower() if isinstance(tag, str) else ""
+
+
+def _child_text(elem: ET.Element, *names: str) -> str:
+    wanted = {n.lower() for n in names}
+    for child in elem:
+        if _local_tag(child.tag) in wanted:
+            text = "".join(child.itertext()).strip()
+            if text:
+                return text
+    return ""
+
+
+def parse_feed(text: str, base_url: str) -> list[dict[str, str]]:
+    """Parse an RSS 2.0 or Atom 1.0 XML feed into normalized record dicts."""
+    raw = (text or "").lstrip()
+    if not raw or not raw.startswith("<"):
+        return []
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return []
+
+    root_tag = _local_tag(root.tag)
+    records: list[dict[str, str]] = []
+
+    if root_tag in ("rss", "rdf"):
+        for item in root.iter():
+            if _local_tag(item.tag) != "item":
+                continue
+            title = strip_html(_child_text(item, "title"))
+            link = _child_text(item, "link") or _child_text(item, "guid")
+            if link:
+                link = urljoin(base_url, link)
+            summary = strip_html(_child_text(item, "encoded", "description"))
+            pub = _child_text(item, "pubdate", "date")
+            author = _child_text(item, "author", "creator")
+            if title or link:
+                records.append({
+                    "title": title,
+                    "url": link,
+                    "date": pub,
+                    "author": author,
+                    "excerpt": summary[:2000],
+                })
+    elif root_tag == "feed":
+        for entry in root:
+            if _local_tag(entry.tag) != "entry":
+                continue
+            title = strip_html(_child_text(entry, "title"))
+            link = ""
+            for child in entry:
+                if _local_tag(child.tag) == "link":
+                    href = (child.attrib.get("href") or "").strip()
+                    rel = (child.attrib.get("rel") or "alternate").strip().lower()
+                    if href and (not link or rel == "alternate"):
+                        link = urljoin(base_url, href)
+                        if rel == "alternate":
+                            break
+            summary = strip_html(_child_text(entry, "content", "summary"))
+            pub = _child_text(entry, "published", "updated")
+            author = ""
+            for child in entry:
+                if _local_tag(child.tag) == "author":
+                    author = _child_text(child, "name") or "".join(child.itertext()).strip()
+                    if author:
+                        break
+            if title or link:
+                records.append({
+                    "title": title,
+                    "url": link,
+                    "date": pub,
+                    "author": author,
+                    "excerpt": summary[:2000],
+                })
+
+    return records
 
 
 def wp_root_from_html(text: str, headers: dict[str, str], base: str) -> str:
@@ -250,12 +351,20 @@ def discover(ladder: Ladder, url: str, kind: str = "auto") -> tuple[list[Endpoin
     url = normalize(url) or url
     origin = origin_of(url)
 
-    # Seed URL is already JSON: use it as-is.
+    # Seed URL is already JSON or an RSS/Atom feed: use it as-is.
     seed = ladder.fetch(url, mode="http", allow_browser=False)
     payload = json_payload(seed)
-    attempts.append({"candidate": url, "status": seed.status, "json": payload is not None})
+    feed_items = parse_feed(seed.text, seed.final_url or url) if payload is None else []
+    attempts.append({
+        "candidate": url,
+        "status": seed.status,
+        "json": payload is not None,
+        "feed": bool(feed_items),
+    })
     if payload is not None and not isinstance(payload, (str, int)):
         return [Endpoint(url=url, kind="json", note="seed returned json")], attempts
+    if feed_items:
+        return [Endpoint(url=url, kind="feed", note="seed returned rss/atom feed")], attempts
 
     candidates: list[Endpoint] = []
 
@@ -272,6 +381,15 @@ def discover(ladder: Ladder, url: str, kind: str = "auto") -> tuple[list[Endpoin
     if kind in ("auto", "json"):
         for path in ("/api", "/api/v1", "/json"):
             candidates.append(Endpoint(url=origin + path, kind="json"))
+
+    if kind in ("auto", "feed"):
+        discovered_feeds = feed_urls_from_html(seed.text, seed.final_url or url)
+        for feed_url in discovered_feeds:
+            candidates.append(Endpoint(url=feed_url, kind="feed", note="discovered from html link"))
+        for path in ("/feed", "/rss.xml", "/atom.xml", "/feed.xml"):
+            cand = origin + path
+            if cand not in discovered_feeds:
+                candidates.append(Endpoint(url=cand, kind="feed"))
 
     return candidates, attempts
 
@@ -297,6 +415,21 @@ def probe(ladder: Ladder, endpoint: Endpoint, per_page: int = 1, items_path: str
         url = f"{url}{sep}per_page={max(1, min(per_page, 100))}&page=1"
 
     result = ladder.fetch(url, mode="http", allow_browser=False)
+    if endpoint.kind == "feed":
+        items = parse_feed(result.text, result.final_url or url)
+        if not items:
+            return Probe(False, endpoint, error=f"not a valid rss/atom feed (http {result.status})")
+        return Probe(
+            ok=True,
+            endpoint=endpoint,
+            items_path="feed",
+            sample=items[0],
+            items=items,
+            next_url="",
+            total=len(items),
+            total_pages=1,
+        )
+
     payload = json_payload(result)
     if payload is None:
         return Probe(False, endpoint, error=f"not json (http {result.status})")

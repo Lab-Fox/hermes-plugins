@@ -1,7 +1,7 @@
 name: desktop-extras
 label: Desktop Extras
 kind: standalone
-version: 2.2.0
+version: 2.3.0
 author: Fox
 description: >
   Two extras for the Desktop app. Nothing to type in a terminal: everything is

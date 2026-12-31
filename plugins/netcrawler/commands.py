@@ -48,7 +48,7 @@ def _status_lines(services: Services) -> list[str]:
     browser_ok = browser_rung.available()
 
     lines = [
-        f"NetCrawler v2.1.0 (profile: {services.profile})",
+        f"NetCrawler v2.2.0 (profile: {services.profile})",
         f"  Data dir:   {settings.data_dir}",
         f"  Corpus:     {stats['documents']} docs, {stats['words']:,} words, {stats['sites']} sites ({_format_bytes(stats['db_bytes'])})",
         f"  Browser:    {'ready' if browser_ok else 'missing patchright/playwright'} (channel={settings.browser_channel}, headless={settings.headless})",
@@ -62,8 +62,8 @@ def _status_lines(services: Services) -> list[str]:
 # --------------------------------------------------------------- slash command
 @commands_plugin.command(
     "netcrawler",
-    description="Show NetCrawler status, corpus sites, active crawl jobs, or prune the corpus",
-    args_hint="[status|sites|jobs|prune]",
+    description="Show NetCrawler status, search the local corpus, list sites/jobs, or prune",
+    args_hint="[status|search <query>|sites|jobs|prune]",
     argument_mode="options",
 )
 def cmd_netcrawler(ctx: CommandContext, raw_args: str) -> str:
@@ -73,6 +73,18 @@ def cmd_netcrawler(ctx: CommandContext, raw_args: str) -> str:
 
     if sub in ("status", "info", "stats"):
         return "\n".join(_status_lines(ctx.services))
+
+    if sub == "search":
+        query = " ".join(tokens[1:]).strip()
+        if not query:
+            return "Usage: /netcrawler search <query>"
+        rows = rt.corpus().search(query, limit=8)
+        if not rows:
+            return f"No local corpus matches for {query!r}."
+        out = [f"Local corpus hits for {query!r} ({len(rows)}):"]
+        for r in rows:
+            out.append(f"- [{r['id']}] {r.get('title') or r['url']}\n  {r['url']}\n  {r.get('snippet') or ''}")
+        return "\n".join(out)
 
     if sub == "sites":
         sites = rt.corpus().list_sites()[:20]

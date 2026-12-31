@@ -199,6 +199,10 @@ class ModelSettingsPageCase(_ApiCase):
         self.assertEqual(page["detected"]["auto_max_output"], 65_536)
         self.assertEqual(page["nanogpt"]["active_key_kind"], "subscription")  # the "sub" account is active
         self.assertEqual(self.api.model_settings(provider="", model="", session="")["model"], "deepseek/x")
+        # Live composer model wins on an untitled chat (no stored session yet) or after a model switch.
+        live = self.api.model_settings(provider="", model="", session="", live_model="minimax/minimax-m4")
+        self.assertEqual((live["provider"], live["model"]), ("nanogpt", "minimax/minimax-m4"))
+        self.assertEqual(live["current"]["model"], "minimax/minimax-m4")
 
     def test_save_keeps_values_and_the_context_override(self):
         body = self.api.ModelSettingsBody(provider="nanogpt", model="minimax/minimax-m4", scope="model",

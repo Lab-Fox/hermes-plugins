@@ -407,11 +407,18 @@ def _hermes_context(provider: str, model: str) -> int | None:
         pool.shutdown(wait=False)
 
 
-def build_model_settings(provider: str = "", model: str = "", session: str = "") -> dict[str, Any]:
+def build_model_settings(provider: str = "", model: str = "", session: str = "",
+                         live_model: str = "") -> dict[str, Any]:
     cfg = _models_cfg()
-    current_provider, current_model = _session_model(session)
+    session_provider, session_model = _session_model(session)
     default_provider, default_model, _ = _default_model()
-    if not current_model:
+    live = (live_model if isinstance(live_model, str) else "").strip()
+    if live:
+        current_model = live
+        current_provider = session_provider or default_provider
+    elif session_model:
+        current_provider, current_model = session_provider, session_model
+    else:
         current_provider, current_model = default_provider, default_model
     provider = (provider or current_provider or default_provider).strip().lower()
     model = (model or current_model).strip()
@@ -460,6 +467,7 @@ class ModelSettingsBody(BaseModel):
     context_window: int | None = None   # model scope; None = Auto
     set_context: bool = False           # only then is context_window applied
     session: str = ""                   # the open chat, so the answer still says which model it uses
+    live_model: str = ""                # live model selected in the Desktop composer (even before 1st message)
     view_provider: str = ""             # the model the page shows, when another one was reset from the list
     view_model: str = ""
 
@@ -474,8 +482,8 @@ def _models_guard(fn, *args):
 
 @router.get("/model-settings")
 def model_settings(provider: str = Query("", max_length=80), model: str = Query("", max_length=300),
-                   session: str = Query("", max_length=200)):
-    return build_model_settings(provider, model, session)
+                   session: str = Query("", max_length=200), live_model: str = Query("", max_length=300)):
+    return build_model_settings(provider, model, session, live_model)
 
 
 @router.post("/model-settings")
@@ -491,7 +499,7 @@ def save_model_settings(body: ModelSettingsBody):
             cfg.set_context_override(provider, model, body.context_window)
     _models_guard(run)
     shown = (body.view_provider, body.view_model) if body.view_model else (provider, model)
-    return {"message": "Saved. New requests use it at once.", **build_model_settings(*shown, body.session)}
+    return {"message": "Saved. New requests use it at once.", **build_model_settings(*shown, body.session, body.live_model)}
 
 
 @router.get("/model-settings/models")
